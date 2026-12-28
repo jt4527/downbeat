@@ -6,6 +6,7 @@ mod keys;
 mod lastfm;
 mod list;
 mod mpd;
+mod random;
 mod scrobbler;
 mod theme;
 mod ui;

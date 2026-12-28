@@ -39,6 +39,7 @@ actions! {
     Shuffle       "shuffle"        "Shuffle: on or off"                  "shuffle"  ALL, ["z"];
     Single        "single"         "Stop after each track: on or off"    "single"   ALL, [];
     Consume       "consume"        "Remove tracks once played: on or off" "consume" ALL, [];
+    Random        "random"         "Add random songs, albums or artists" "random"   ALL, ["`"];
     ReplayGain    "replaygain"     "ReplayGain: level out the volume"    "replaygain" ALL, [];
     Love          "love"           "Love this track on last.fm (or undo)" "love"    ALL, ["f"];
     Themes        "themes"         "Choose a theme"                      "themes"   ALL, ["t"];

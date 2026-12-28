@@ -5,6 +5,7 @@ use crate::config;
 use crate::keys::{self, Action};
 use crate::list::List;
 use crate::mpd::{Playing, Song};
+use crate::random::KINDS;
 use crate::theme::{self, Theme};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -214,6 +215,7 @@ fn hints(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) {
             Overlay::Themes { .. } => &[("↑↓", "try"), ("Enter", "keep"), ("e", "make your own copy"), ("Esc", "go back")],
             Overlay::Prompt { .. } => &[("Enter", "save"), ("Esc", "cancel")],
             Overlay::Confirm { .. } => &[("y", "yes"), ("n", "no")],
+            Overlay::Random { .. } => &[("↑↓", "choose"), ("0-9", "how many"), ("Enter", "add to the queue"), ("Esc", "cancel")],
         }
     } else if app.screen == Screen::Search && app.search.typing {
         &[("Type", "to search"), ("↓", "go to the results"), ("Tab", "next screen")]
@@ -394,7 +396,8 @@ fn input(buf: &mut Buffer, area: Rect, label: &str, text: &str, t: &Theme) -> Po
 fn queue(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Position> {
     if app.queue.is_empty() {
         let go = format!("Press {} for the library or {} to search.", app.keys.key_text(Action::ToLibrary), app.keys.key_text(Action::ToSearch));
-        empty(buf, area, &["The queue is empty", &go], t);
+        let lucky = format!("Or press {} to add something random.", app.keys.key_text(Action::Random));
+        empty(buf, area, &["The queue is empty", &go, &lucky], t);
         return None;
     }
     let area = cover(app, area, buf, t);
@@ -609,6 +612,7 @@ fn overlay(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Pos
         Overlay::Themes { list, .. } => ("Theme", 40, list.count() as u16 + 2),
         Overlay::Prompt { title, .. } => (*title, 50, 3),
         Overlay::Confirm { question, .. } => ("Are you sure?", question.width() as u16 + 6, 3),
+        Overlay::Random { .. } => ("Add something random", 44, KINDS.len() as u16 + 4),
     };
     let (w, h) = (want_w.min(space.width), want_h.min(space.height));
     // The theme picker sits at the side, so the preview isn't hidden behind it.
@@ -646,6 +650,23 @@ fn overlay(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Pos
                 app.hits.extend(overlay_rows(hits));
             }
             Overlay::Prompt { text, .. } => cursor = Some(input(buf, row(inner, 0), "› ", text, t)),
+            Overlay::Random { list: l, count, .. } => {
+                let mut hits = Vec::new();
+                let r = Rect { height: inner.height.min(KINDS.len() as u16), ..inner };
+                list(&mut hits, l, r, buf, t, 0, true, |i| {
+                    let cells = vec![(KINDS[i].label, inner.width as usize, t.text)];
+                    Row { cells, right: KINDS[i].key.to_string(), bold: false }
+                });
+                app.hits.extend(overlay_rows(hits));
+                let y = KINDS.len() as u16 + 1;
+                if y < inner.height {
+                    cursor = Some(input(buf, row(inner, y), "How many: ", count, t));
+                    let kind = &KINDS[l.row()];
+                    let word = if count == "1" { kind.one } else { kind.many };
+                    let x = cursor.map_or(inner.x, |c| c.x) + 1;
+                    put(buf, x, inner.y + y, inner.right().saturating_sub(x) as usize, word, fg(t.dim));
+                }
+            }
             Overlay::Confirm { question, .. } => {
                 put(buf, inner.x + 1, inner.y, inner.width as usize - 1, question, fg(t.text));
             }
@@ -744,7 +765,7 @@ mod tests {
     fn draws_every_screen_at_every_size() {
         for down in [false, true] {
             for (s, _, _) in SCREENS {
-                for overlay in ["", "menu", "themes", "clear"] {
+                for overlay in ["", "menu", "themes", "clear", "random"] {
                     let mut a = app();
                     a.screen = s;
                     a.strip = true;
@@ -752,6 +773,7 @@ mod tests {
                     match overlay {
                         "menu" => a.act(Action::Menu),
                         "themes" => a.act(Action::Themes),
+                        "random" => a.act(Action::Random),
                         "clear" => a.act(Action::Clear),
                         _ => a.filter.text = "a".into(),
                     }
@@ -806,6 +828,28 @@ mod tests {
         assert_eq!(is_red(&mut a, 70, 30), 0);
         press(&mut a, KeyCode::Char('c'));
         assert_eq!(is_red(&mut a, 120, 30), 0);
+    }
+
+    #[test]
+    fn asks_what_and_how_many_when_adding_at_random() {
+        let mut a = app();
+        let line = |a: &mut App| screen(a, 90, 24).into_iter().find(|l| l.contains("How many")).unwrap();
+        press(&mut a, KeyCode::Char('`'));
+        assert!(line(&mut a).contains("How many: 10 songs"));
+        press(&mut a, KeyCode::Char('b'));
+        assert!(line(&mut a).contains("How many: 1 album"));
+        for c in "2x5".chars() {
+            press(&mut a, KeyCode::Char(c));
+        }
+        // A number you typed stays when you change your mind about the kind.
+        press(&mut a, KeyCode::Down);
+        assert!(line(&mut a).contains("How many: 25 artists"), "{}", line(&mut a));
+        press(&mut a, KeyCode::Backspace);
+        press(&mut a, KeyCode::Backspace);
+        press(&mut a, KeyCode::Enter);
+        assert!(a.overlay.is_some(), "nothing to add yet");
+        press(&mut a, KeyCode::Esc);
+        assert!(a.overlay.is_none() && !a.quit);
     }
 
     #[test]

@@ -44,6 +44,11 @@ raise `delay_ms` in the config.
 Covers come from inside the track, or from a picture beside it called something
 like `cover`, `folder` or `front`. They hide themselves when the window is narrow.
 
+## Something random
+
+Press the backtick key, choose songs, albums or artists, type how many, and
+press Enter. They go on the end of the queue. Songs already in it are left out.
+
 ## ReplayGain
 
 mpd does the levelling, using the ReplayGain tags in your files. Press Space and

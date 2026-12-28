@@ -5,6 +5,7 @@ use crate::keys::{self, Action, KeyMap};
 use crate::lastfm::{Api, Credentials};
 use crate::list::List;
 use crate::mpd::{self, quote, Addr, Client, Playing, Song, Status};
+use crate::random::{self, KINDS};
 use crate::scrobbler::{self, Report, State};
 use crate::theme::{self, Theme};
 use crate::viz::{audio::Format, scenes::SCENES, Visualiser};
@@ -102,6 +103,8 @@ pub enum Overlay {
     Themes { entries: Vec<theme::Entry>, list: List, before: (String, Theme) },
     Prompt { title: &'static str, text: String, ask: Ask },
     Confirm { question: String, sure: Sure },
+    /// `fresh` until a digit is typed: the first one replaces the suggestion.
+    Random { list: List, count: String, fresh: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -165,6 +168,8 @@ pub struct App {
     pub loved: Option<bool>,
     /// mpd's ReplayGain mode: off, auto, album or track. Empty until known.
     pub replay_gain: String,
+    /// The kind of random thing added last, and how many of each.
+    random: (usize, [usize; 3]),
     pub hits: Vec<(Rect, Hit)>,
     clicked: Option<(Hit, Instant)>,
     pub tx: Sender<Msg>,
@@ -259,6 +264,7 @@ impl App {
             warned_mpdscribble: false,
             loved: None,
             replay_gain: String::new(),
+            random: (random::SONGS, [10, 1, 1]),
             hits: vec![],
             clicked: None,
             tx,
@@ -873,6 +879,12 @@ impl App {
             Shuffle => self.toggle("random", self.status.random, "Shuffle"),
             Single => self.toggle("single", self.status.single, "Stop after each track"),
             Consume => self.toggle("consume", self.status.consume, "Remove once played"),
+            Random => {
+                let mut list = List::default();
+                list.set_len(KINDS.len());
+                list.select(self.random.0);
+                self.overlay = Some(Overlay::Random { list, count: self.random.1[self.random.0].to_string(), fresh: true });
+            }
             ReplayGain => {
                 let next = match self.replay_gain.as_str() {
                     "off" => "auto",
@@ -989,6 +1001,63 @@ impl App {
         }
     }
 
+    fn add_random(&mut self, kind: usize, count: usize) {
+        self.random.0 = kind;
+        self.random.1[kind] = count;
+        let (list, tag) = match kind {
+            random::SONGS => ("list file", "file"),
+            random::ALBUMS => ("list album group albumartist", "Album"),
+            _ => ("list albumartist", "AlbumArtist"),
+        };
+        let Some(pairs) = self.mpd(|c| c.run(list)) else { return };
+        let queued: HashSet<&str> = self.queue.iter().map(|s| s.file.as_str()).collect();
+        let empty = pairs.is_empty();
+        let mut artist = String::new();
+        // What to call each one, and the command that adds it.
+        let mut choices: Vec<(String, String)> = Vec::new();
+        for (k, v) in pairs {
+            if k == tag && !v.is_empty() {
+                match kind {
+                    random::SONGS if queued.contains(v.as_str()) => {}
+                    random::SONGS => choices.push((String::new(), format!("add {}", quote(&v)))),
+                    random::ALBUMS => {
+                        choices.push((v.clone(), format!("findadd albumartist {} album {}", quote(&artist), quote(&v))))
+                    }
+                    _ => choices.push((v.clone(), format!("findadd albumartist {}", quote(&v)))),
+                }
+            } else if k == "AlbumArtist" {
+                artist = v;
+            }
+        }
+        let kind = &KINDS[kind];
+        if choices.is_empty() {
+            return self.say(match (empty, kind.key) {
+                (false, 's') => "Every song you have is already in the queue".to_string(),
+                _ => format!("There are no {} to choose from", kind.many),
+            });
+        }
+        let picked = random::pick(choices, count);
+        let before = self.status.queue_len;
+        if !self.batch(&picked.iter().map(|p| p.1.clone()).collect::<Vec<_>>()) {
+            return;
+        }
+        let tracks = self.status.queue_len.saturating_sub(before);
+        let tracks = format!("{tracks} {}", if tracks == 1 { "track" } else { "tracks" });
+        self.say(match (&picked[..], kind.key) {
+            ([_], 's') => "Added a random song".to_string(),
+            (p, 's') => format!("Added {} random songs", p.len()),
+            ([(name, _)], _) => format!("Added {name}: {tracks}"),
+            (p, _) => format!("Added {} random {}: {tracks}", p.len(), kind.many),
+        });
+    }
+
+    /// Another kind was chosen: suggest the number used for it last time.
+    fn random_kind(&mut self) {
+        if let Some(Overlay::Random { list, count, fresh: true }) = &mut self.overlay {
+            *count = self.random.1[list.row()].to_string();
+        }
+    }
+
     fn sure(&mut self, s: Sure) {
         match s {
             Sure::Clear => {
@@ -1083,6 +1152,9 @@ impl App {
                 self.save_queue(text.trim().to_string())
             }
             Some(Overlay::Confirm { sure, .. }) => self.sure(sure),
+            Some(Overlay::Random { list, count, .. }) if count.parse().is_ok_and(|n: usize| n > 0) => {
+                self.add_random(list.row(), count.parse().unwrap_or(1));
+            }
             other => self.overlay = other,
         }
     }
@@ -1140,6 +1212,31 @@ impl App {
                 KeyCode::Char('y') => self.choose(),
                 KeyCode::Char('n' | 'q') => self.cancel(),
                 _ => {}
+            },
+            Some(Overlay::Random { list, count, fresh }) => match k.code {
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    if std::mem::take(fresh) {
+                        count.clear();
+                    }
+                    if count.len() < 3 {
+                        count.push(c);
+                    }
+                }
+                KeyCode::Backspace => {
+                    *fresh = false;
+                    count.pop();
+                }
+                KeyCode::Char('q') => self.cancel(),
+                code => {
+                    let named = KINDS.iter().position(|x| code == KeyCode::Char(x.key));
+                    match (named, code) {
+                        (Some(i), _) => list.go(i),
+                        (_, KeyCode::Char('j')) => list.step(1),
+                        (_, KeyCode::Char('k')) => list.step(-1),
+                        _ => list.step(step),
+                    }
+                    self.random_kind();
+                }
             },
             None => {}
         }
@@ -1241,6 +1338,10 @@ impl App {
                         list.step(by.signum());
                         self.preview();
                     }
+                    Some(Overlay::Random { list, .. }) => {
+                        list.step(by.signum());
+                        self.random_kind();
+                    }
                     Some(_) => {}
                     None => match hit {
                         Some((_, Hit::Sound | Hit::Seek)) => self.volume(if by < 0 { 5 } else { -5 }),
@@ -1299,21 +1400,21 @@ impl App {
         if self.overlay.is_some() {
             match hit {
                 Some((_, Hit::OverlayRow(row))) => {
-                    let theme = match &mut self.overlay {
+                    // These two show something for the selected row, so one click only selects.
+                    let waits = match &mut self.overlay {
                         Some(Overlay::Menu { list, .. }) => {
                             list.go(row);
                             false
                         }
-                        Some(Overlay::Themes { list, .. }) => {
+                        Some(Overlay::Themes { list, .. } | Overlay::Random { list, .. }) => {
                             list.go(row);
                             true
                         }
                         _ => return,
                     };
-                    if theme {
-                        self.preview();
-                    }
-                    if !theme || double {
+                    self.preview();
+                    self.random_kind();
+                    if !waits || double {
                         self.choose();
                     }
                 }
