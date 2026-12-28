@@ -3,6 +3,7 @@ name = "downbeat"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
+license = "MIT"
 description = "A terminal player for mpd with easy themes, keys you don't have to memorise, and a visualiser that hits on the beat"
 
 [dependencies]

@@ -104,3 +104,7 @@ scroll over the bottom to change the volume, right-click for the menu.
 `cargo test` runs the tests. To see every scene as a picture:
 
     SHEET=/tmp/scenes.png THEME=neon cargo test contact_sheet -- --ignored
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
