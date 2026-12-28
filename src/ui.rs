@@ -629,9 +629,10 @@ fn overlay(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Pos
                     put(buf, r.x + 1, r.y, r.width as usize, "Nothing by that name", fg(t.dim));
                 }
                 let keys = &app.keys;
+                let labels: Vec<String> = items.iter().map(|a| app.menu_label(*a)).collect();
                 let mut hits = Vec::new();
                 list(&mut hits, l, r, buf, t, 0, true, |i| {
-                    Row { cells: vec![(items[i].label(), r.width as usize, t.text)], right: keys.key_text(items[i]), bold: false }
+                    Row { cells: vec![(labels[i].as_str(), r.width as usize, t.text)], right: keys.key_text(items[i]), bold: false }
                 });
                 app.hits.extend(overlay_rows(hits));
             }

@@ -163,6 +163,8 @@ pub struct App {
     started_scrobbler: Option<Instant>,
     warned_mpdscribble: bool,
     pub loved: Option<bool>,
+    /// mpd's ReplayGain mode: off, auto, album or track. Empty until known.
+    pub replay_gain: String,
     pub hits: Vec<(Rect, Hit)>,
     clicked: Option<(Hit, Instant)>,
     pub tx: Sender<Msg>,
@@ -256,6 +258,7 @@ impl App {
             started_scrobbler: None,
             warned_mpdscribble: false,
             loved: None,
+            replay_gain: String::new(),
             hits: vec![],
             clicked: None,
             tx,
@@ -324,6 +327,7 @@ impl App {
                 self.library.loaded = false;
                 self.playlists.loaded = false;
                 self.refresh_status();
+                self.refresh_replay_gain();
                 self.load_screen();
             }
             Err(e) => {
@@ -363,6 +367,12 @@ impl App {
                 self.fetch_loved();
                 self.fetch_art();
             }
+        }
+    }
+
+    fn refresh_replay_gain(&mut self) {
+        if let Some(p) = self.mpd(|c| c.run("replay_gain_status")) {
+            self.replay_gain = p.into_iter().find(|(k, _)| k == "replay_gain_mode").map(|(_, v)| v).unwrap_or_default();
         }
     }
 
@@ -863,6 +873,23 @@ impl App {
             Shuffle => self.toggle("random", self.status.random, "Shuffle"),
             Single => self.toggle("single", self.status.single, "Stop after each track"),
             Consume => self.toggle("consume", self.status.consume, "Remove once played"),
+            ReplayGain => {
+                let next = match self.replay_gain.as_str() {
+                    "off" => "auto",
+                    "auto" => "album",
+                    "album" => "track",
+                    _ => "off",
+                };
+                if self.command(&format!("replay_gain_mode {next}")) {
+                    self.replay_gain = next.into();
+                    self.say(match next {
+                        "auto" => "ReplayGain: auto (track levels when shuffling, album levels otherwise)",
+                        "album" => "ReplayGain: album (keeps quiet tracks quiet within an album)",
+                        "track" => "ReplayGain: track (every track equally loud)",
+                        _ => "ReplayGain: off",
+                    });
+                }
+            }
             Love => self.love(),
             Themes => {
                 let entries = theme::list();
@@ -999,6 +1026,14 @@ impl App {
 
     // ---- the menu
 
+    /// How an action reads in the menu, with its current setting where that helps.
+    pub fn menu_label(&self, a: Action) -> String {
+        match a {
+            Action::ReplayGain if !self.replay_gain.is_empty() => format!("ReplayGain: {} (Enter for the next mode)", self.replay_gain),
+            _ => a.label().to_string(),
+        }
+    }
+
     pub fn menu_items(&self, text: &str) -> Vec<Action> {
         let w = words(text);
         let here = self.screen.bit();
@@ -1034,6 +1069,10 @@ impl App {
             Some(Overlay::Menu { text, list }) => {
                 if let Some(a) = list.selected().and_then(|i| self.menu_items(&text).get(i).copied()) {
                     self.act(a);
+                    if a == Action::ReplayGain {
+                        // Stay open: there are several modes to step through.
+                        self.overlay = Some(Overlay::Menu { text, list });
+                    }
                 }
             }
             Some(Overlay::Themes { .. }) => {
@@ -1334,6 +1373,9 @@ impl App {
                     self.playlists.loaded = false;
                 }
                 self.refresh_status();
+                if what.contains("options") {
+                    self.refresh_replay_gain();
+                }
                 self.load_screen();
                 if self.screen == Screen::Search {
                     self.load_beside();

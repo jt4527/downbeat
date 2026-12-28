@@ -44,6 +44,13 @@ raise `delay_ms` in the config.
 Covers come from inside the track, or from a picture beside it called something
 like `cover`, `folder` or `front`. They hide themselves when the window is narrow.
 
+## ReplayGain
+
+mpd does the levelling, using the ReplayGain tags in your files. Press Space and
+type "gain" to see the mode, and Enter to step through off, auto, album and track.
+mpd goes back to the setting in `mpd.conf` when it restarts, so put your usual one
+there: `replaygain "auto"`
+
 ## last.fm
 
     downbeat login
