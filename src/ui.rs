@@ -397,6 +397,7 @@ fn queue(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Posit
         empty(buf, area, &["The queue is empty", &go], t);
         return None;
     }
+    let area = cover(app, area, buf, t);
     let (area, cursor) = filter_line(app, area, buf, t, app.queue_list.count());
     let playing = app.status.song_id;
     let q = &app.queue;
@@ -405,6 +406,43 @@ fn queue(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Posit
         song_row(&q[i], artist_of(&q[i]), on, area.width as usize, t)
     });
     cursor
+}
+
+/// The playing album's cover down the right-hand side. Returns the room left for the list.
+fn cover(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Rect {
+    let Some(s) = app.song.as_ref().filter(|_| app.show_cover) else { return area };
+    // The list matters more: below this there isn't room for both.
+    if area.width < 76 || area.height < 11 {
+        return area;
+    }
+    let shape = crate::cover::cell_shape();
+    // As big as fits in two fifths of the width, leaving three lines for the caption.
+    let most = area.width * 2 / 5 - 3;
+    let h = (area.height - 4).min((most as f32 / shape) as u16);
+    let w = ((h as f32 * shape).round() as u16).min(most);
+    let pane = Rect { x: area.right() - w - 3, width: w + 3, ..area };
+    for y in pane.y..pane.bottom() {
+        buf[(pane.x, y)].set_char('│').set_fg(t.border);
+    }
+    let square = Rect { x: pane.x + 2, y: pane.y + 1, width: w, height: h };
+    if !app.cover.draw(square, buf) {
+        buf.set_style(square, Style::new().bg(t.selection));
+        let text = "♪ no cover";
+        put(buf, square.x + w.saturating_sub(10) / 2, square.y + h / 2, w as usize, text, fg(t.dim).bg(t.selection));
+    }
+    let year: String = s.date.chars().take(4).collect();
+    let mut album = s.album.clone();
+    if !album.is_empty() && !year.is_empty() {
+        album += &format!(" · {year}");
+    }
+    let artist = if s.album_artist.is_empty() { s.artist() } else { s.album_artist.clone() };
+    for (i, (text, c)) in [(album, t.text), (artist, t.dim)].iter().enumerate() {
+        let y = square.bottom() + 1 + i as u16;
+        if y < pane.bottom() {
+            put(buf, square.x, y, w as usize, text, fg(*c));
+        }
+    }
+    Rect { width: area.width - pane.width, ..area }
 }
 
 /// Joining several artists needs new text; one is by far the usual case.
@@ -748,6 +786,25 @@ mod tests {
         assert!(a.menu_items("").contains(&Action::Consume));
         press(&mut a, KeyCode::Esc);
         assert!(a.overlay.is_none());
+    }
+
+    #[test]
+    fn the_cover_sits_beside_the_queue_when_there_is_room() {
+        let mut a = app();
+        a.cover.set(Some(image::RgbImage::from_pixel(300, 300, image::Rgb([200, 30, 30]))));
+        let wide = screen(&mut a, 120, 30);
+        assert!(wide.iter().any(|l| l.contains("An Album")), "caption");
+        assert!(wide[1].contains('│') && wide[2].contains("1:41"));
+        let is_red = |a: &mut App, w, h| {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            draw(a, area, &mut buf);
+            buf.content.iter().filter(|c| c.bg == Color::Rgb(200, 30, 30)).count()
+        };
+        assert!(is_red(&mut a, 120, 30) > 300);
+        assert_eq!(is_red(&mut a, 70, 30), 0);
+        press(&mut a, KeyCode::Char('c'));
+        assert_eq!(is_red(&mut a, 120, 30), 0);
     }
 
     #[test]

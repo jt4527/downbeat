@@ -60,6 +60,7 @@ pub fn write_atomic(path: &Path, data: &[u8], private: bool) -> io::Result<()> {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub theme: String,
+    pub cover: bool,
     pub mpd: MpdConfig,
     pub visualiser: VisConfig,
     pub lastfm: LastfmConfig,
@@ -70,6 +71,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             theme: "midnight".into(),
+            cover: true,
             mpd: MpdConfig::default(),
             visualiser: VisConfig::default(),
             lastfm: LastfmConfig::default(),
@@ -208,8 +210,7 @@ fn edit(text: &str, table: Option<&str>, key: &str, value: toml_edit::Value) -> 
     Ok(doc.to_string())
 }
 
-/// The FIFO output from the user's mpd.conf: its path and audio format.
-pub fn find_fifo() -> Option<(PathBuf, Option<String>)> {
+fn mpd_conf() -> Option<String> {
     let candidates = [
         xdg("XDG_CONFIG_HOME", ".config").join("mpd/mpd.conf"),
         home().join(".mpdconf"),
@@ -217,8 +218,23 @@ pub fn find_fifo() -> Option<(PathBuf, Option<String>)> {
         PathBuf::from("/etc/mpd.conf"),
     ];
     // mpd reads only the first of these that exists.
-    let text = candidates.iter().find_map(|p| fs::read_to_string(p).ok())?;
-    parse_fifo(&text)
+    candidates.iter().find_map(|p| fs::read_to_string(p).ok())
+}
+
+/// The FIFO output from the user's mpd.conf: its path and audio format.
+pub fn find_fifo() -> Option<(PathBuf, Option<String>)> {
+    parse_fifo(&mpd_conf()?)
+}
+
+/// Where mpd.conf says the music is.
+pub fn music_dir() -> Option<PathBuf> {
+    parse_music_dir(&mpd_conf()?)
+}
+
+fn parse_music_dir(text: &str) -> Option<PathBuf> {
+    let line = text.lines().map(str::trim).find(|l| l.starts_with("music_directory"))?;
+    let p = line.split('"').nth(1)?;
+    Some(p.strip_prefix("~/").map_or_else(|| PathBuf::from(p), |r| home().join(r)))
 }
 
 fn parse_fifo(text: &str) -> Option<(PathBuf, Option<String>)> {
@@ -268,6 +284,12 @@ audio_output {
 }"#;
         assert_eq!(parse_fifo(t), Some(("/tmp/mpd.fifo".into(), Some("44100:16:2".into()))));
         assert_eq!(parse_fifo("audio_output {\n type \"alsa\"\n}"), None);
+    }
+
+    #[test]
+    fn finds_the_music() {
+        assert_eq!(parse_music_dir("# music_directory \"/no\"\nmusic_directory  \"/srv/My Music\" # x"), Some("/srv/My Music".into()));
+        assert_eq!(parse_music_dir("music_directory \"~/Music\""), Some(home().join("Music")));
     }
 
     #[test]

@@ -5,24 +5,57 @@ use crate::theme::{Rgb, Theme};
 use ratatui::style::Color;
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::Path;
+
+pub struct Art {
+    pub theme: Theme,
+    pub picture: image::RgbImage,
+}
 
 /// Fetch the cover for a track: the one in the file, else the one in its folder.
 pub fn fetch(addr: &Addr, uri: &str) -> Option<Vec<u8>> {
     let mut c = Client::connect(addr).ok()?;
     // Pictures come in pieces; the default piece is only 8 kB. Older mpd lacks this.
     let _ = c.run("binarylimit 262144");
-    ["readpicture", "albumart"].iter().find_map(|cmd| c.binary(cmd, uri).ok().filter(|d| !d.is_empty()))
+    ["readpicture", "albumart"].iter().find_map(|cmd| c.binary(cmd, uri).ok().filter(|d| !d.is_empty())).or_else(|| {
+        // mpd only looks for files called "cover". Others are common, so look ourselves if we can.
+        let told = c.run("config").ok().and_then(|p| p.into_iter().find(|(k, _)| k == "music_directory"));
+        let music = told.map(|(_, v)| v.into()).or_else(crate::config::music_dir).filter(|_| addr.is_local())?;
+        beside(&music.join(uri))
+    })
 }
 
-pub fn theme_from_image(data: &[u8]) -> Option<Theme> {
+/// A picture in the same folder as the track that looks like its cover.
+fn beside(track: &Path) -> Option<Vec<u8>> {
+    let mut found: Vec<(usize, std::path::PathBuf)> = std::fs::read_dir(track.parent()?)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let ext = p.extension()?.to_str()?.to_lowercase();
+            let name = p.file_stem()?.to_str()?.to_lowercase();
+            let rank = ["cover", "folder", "front", "album"].iter().position(|n| name.contains(n))?;
+            matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp").then_some((rank, p))
+        })
+        .collect();
+    found.sort();
+    let (_, p) = found.into_iter().next()?;
+    std::fs::metadata(&p).ok().filter(|m| m.len() < 32 * 1024 * 1024)?;
+    std::fs::read(p).ok()
+}
+
+pub fn read(data: &[u8]) -> Option<Art> {
     let mut reader = image::ImageReader::new(Cursor::new(data)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(12_000);
     limits.max_image_height = Some(12_000);
     limits.max_alloc = Some(512 * 1024 * 1024);
     reader.limits(limits);
-    let small = reader.decode().ok()?.thumbnail(80, 80).to_rgb8();
-    Some(theme_from_pixels(&small.pixels().map(|p| p.0).collect::<Vec<_>>()))
+    // Plenty for a terminal, and quick to resize when the window changes.
+    let picture = reader.decode().ok()?.thumbnail(500, 500).to_rgb8();
+    let small = image::imageops::thumbnail(&picture, 80.min(picture.width()), 80.min(picture.height()));
+    let theme = theme_from_pixels(&small.pixels().map(|p| p.0).collect::<Vec<_>>());
+    Some(Art { theme, picture })
 }
 
 fn luminance(c: Rgb) -> f32 {
@@ -187,7 +220,19 @@ mod tests {
     }
 
     #[test]
+    fn finds_covers_mpd_does_not_look_for() {
+        let d = std::env::temp_dir().join(format!("downbeat-art-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["Back.jpg", "Folder.JPG", "AlbumArtSmall.jpg", "notes.txt"] {
+            std::fs::write(d.join(f), f).unwrap();
+        }
+        assert_eq!(beside(&d.join("01.flac")).unwrap(), b"Folder.JPG");
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(beside(&d.join("01.flac")).is_none());
+    }
+
+    #[test]
     fn rubbish_is_not_a_picture() {
-        assert!(theme_from_image(b"not a picture").is_none());
+        assert!(read(b"not a picture").is_none());
     }
 }

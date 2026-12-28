@@ -4,6 +4,9 @@
 # Pick one with t in the player, which saves it here.
 theme = "midnight"
 
+# Show the album cover beside the queue. c in the player turns it on and off.
+cover = true
+
 [mpd]
 # Normally found by itself: MPD_HOST and MPD_PORT, then mpd's own socket,
 # then localhost:6600.

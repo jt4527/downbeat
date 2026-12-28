@@ -68,6 +68,7 @@ actions! {
     ToPlaying     "go_to_playing"  "Go to the playing track"             "find playing" QUEUE, ["o"];
     Clear         "clear"          "Clear the queue"                     "clear"    QUEUE, ["C"];
     SaveQueue     "save_queue"     "Save the queue as a playlist"        "save"     QUEUE, ["w"];
+    Cover         "cover"          "Show the album cover by the queue"   "cover"    QUEUE, ["c"];
     DeletePlaylist "delete_playlist" "Delete this playlist"              "delete"   PLAYLISTS, ["d", "delete"];
     Update        "update"         "Look for new music"                  "update"   ALL, ["u"];
 }

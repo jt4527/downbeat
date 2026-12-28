@@ -6,6 +6,7 @@ A terminal player for mpd, in the spirit of ncmpcpp and cmus.
   Space opens a searchable menu of everything, with the key beside each action.
 - **Easy themes.** Press `t` and scroll: each one shows as you pass it.
 - **A visualiser that hits on the beat.** Six scenes. Press `v` for the next one.
+- **Album covers** beside the queue, in any terminal. Press `c` to hide them.
 - **last.fm built in.** It keeps scrobbling after you close the player, and
   holds on to your plays when you're offline.
 
@@ -37,6 +38,11 @@ It uses the same audio feed as ncmpcpp's, and reads its location from your
 Only one program can read the feed at a time, so close ncmpcpp's visualiser first.
 `V` shows a strip of it under the lists. If the picture runs ahead of the sound,
 raise `delay_ms` in the config.
+
+## Album covers
+
+Covers come from inside the track, or from a picture beside it called something
+like `cover`, `folder` or `front`. They hide themselves when the window is narrow.
 
 ## last.fm
 

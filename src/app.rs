@@ -8,7 +8,8 @@ use crate::mpd::{self, quote, Addr, Client, Playing, Song, Status};
 use crate::scrobbler::{self, Report, State};
 use crate::theme::{self, Theme};
 use crate::viz::{audio::Format, scenes::SCENES, Visualiser};
-use crate::art;
+use crate::art::{self, Art};
+use crate::cover::Cover;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::collections::HashSet;
@@ -21,7 +22,7 @@ pub enum Msg {
     /// These parts of mpd changed. Empty means "just connected: everything".
     Changed(Vec<String>),
     /// The theme made from this track's cover, if it has one.
-    Art(String, Option<Theme>),
+    Art(String, Option<Art>),
     Loved { file: String, on: bool, asked: bool },
     Problem(String),
 }
@@ -150,6 +151,8 @@ pub struct App {
     theme_check: Instant,
     art_for: Option<String>,
     art_theme: Option<Theme>,
+    pub cover: Cover,
+    pub show_cover: bool,
     pub viz: Visualiser,
     pub strip: bool,
     active: Instant,
@@ -241,6 +244,8 @@ impl App {
             theme_check: now,
             art_for: None,
             art_theme: None,
+            cover: Cover::default(),
+            show_cover: cfg.cover,
             viz: Visualiser::new(source, cfg.visualiser.delay_ms, &cfg.visualiser.scene),
             strip: cfg.visualiser.strip,
             active: now,
@@ -415,15 +420,16 @@ impl App {
 
     fn fetch_art(&mut self) {
         let Some(song) = &self.song else { return };
-        if self.theme_id != theme::ALBUM_ART || self.art_for.as_ref() == Some(&song.file) {
+        let wanted = self.show_cover || self.theme_id == theme::ALBUM_ART;
+        if !wanted || self.art_for.as_ref() == Some(&song.file) {
             return;
         }
         let file = song.file.clone();
         self.art_for = Some(file.clone());
         let (addr, tx) = (self.addr.clone(), self.tx.clone());
         thread::spawn(move || {
-            let theme = art::fetch(&addr, &file).and_then(|d| art::theme_from_image(&d));
-            let _ = tx.send(Msg::Art(file, theme));
+            let found = art::fetch(&addr, &file).and_then(|d| art::read(&d));
+            let _ = tx.send(Msg::Art(file, found));
         });
     }
 
@@ -873,6 +879,12 @@ impl App {
             Strip => {
                 self.strip = !self.strip;
                 self.remember(Some("visualiser"), "strip", self.strip.into());
+            }
+            Cover => {
+                self.show_cover = !self.show_cover;
+                self.say(if self.show_cover { "Album cover on" } else { "Album cover off" });
+                self.remember(None, "cover", self.show_cover.into());
+                self.fetch_art();
             }
             ToQueue => self.go(Screen::Queue),
             ToLibrary => self.go(Screen::Library),
@@ -1327,9 +1339,14 @@ impl App {
                     self.load_beside();
                 }
             }
-            Msg::Art(file, theme) => {
+            Msg::Art(file, found) => {
+                // The old cover stays until now, so tracks from one album don't make it blink.
                 if self.song.as_ref().is_some_and(|s| s.file == file) {
-                    let theme = theme.unwrap_or_else(|| Theme { name: "Album art".into(), ..Theme::default() });
+                    let (theme, picture) = match found {
+                        Some(a) => (a.theme, Some(a.picture)),
+                        None => (Theme { name: "Album art".into(), ..Theme::default() }, None),
+                    };
+                    self.cover.set(picture);
                     self.art_theme = Some(theme.clone());
                     if self.theme_id == theme::ALBUM_ART {
                         self.theme = theme;
