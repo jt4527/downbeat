@@ -1,0 +1,13 @@
+name = "Catppuccin"
+background = "#1e1e2e"
+text = "#cdd6f4"
+dim = "#7f849c"
+accent = "#cba6f7"
+selection = "#45475a"
+selection_text = "#ffffff"
+playing = "#a6e3a1"
+progress = "#cba6f7"
+border = "#45475a"
+love = "#f38ba8"
+warning = "#f9e2af"
+visualiser = ["#89b4fa", "#cba6f7", "#f5c2e7", "#f9e2af"]

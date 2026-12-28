@@ -1,0 +1,13 @@
+name = "Gruvbox"
+background = "#282828"
+text = "#ebdbb2"
+dim = "#a89984"
+accent = "#fabd2f"
+selection = "#504945"
+selection_text = "#fbf1c7"
+playing = "#b8bb26"
+progress = "#fe8019"
+border = "#504945"
+love = "#fb4934"
+warning = "#fabd2f"
+visualiser = ["#458588", "#8ec07c", "#fabd2f", "#fb4934"]

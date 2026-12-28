@@ -1,0 +1,14 @@
+# Optional: scrobble from login, even if you never open the player.
+# Copy to ~/.config/systemd/user/ and run:
+#   systemctl --user enable --now downbeat-scrobbler
+[Unit]
+Description=Tell last.fm what mpd is playing
+After=mpd.service
+
+[Service]
+ExecStart=%h/.cargo/bin/downbeat scrobbler
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

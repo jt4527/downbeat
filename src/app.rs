@@ -1,0 +1,1417 @@
+//! What the player knows, and what each action does.
+
+use crate::config::{self, Config};
+use crate::keys::{self, Action, KeyMap};
+use crate::lastfm::{Api, Credentials};
+use crate::list::List;
+use crate::mpd::{self, quote, Addr, Client, Playing, Song, Status};
+use crate::scrobbler::{self, Report, State};
+use crate::theme::{self, Theme};
+use crate::viz::{audio::Format, scenes::SCENES, Visualiser};
+use crate::art;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use std::collections::HashSet;
+use std::sync::mpsc::Sender;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+pub enum Msg {
+    Input(Event),
+    /// These parts of mpd changed. Empty means "just connected: everything".
+    Changed(Vec<String>),
+    /// The theme made from this track's cover, if it has one.
+    Art(String, Option<Theme>),
+    Loved { file: String, on: bool, asked: bool },
+    Problem(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Screen {
+    Queue,
+    Library,
+    Search,
+    Playlists,
+    Visualiser,
+}
+
+pub const SCREENS: [(Screen, &str, u8); 5] = [
+    (Screen::Queue, "Queue", keys::QUEUE),
+    (Screen::Library, "Library", keys::LIBRARY),
+    (Screen::Search, "Search", keys::SEARCH),
+    (Screen::Playlists, "Playlists", keys::PLAYLISTS),
+    (Screen::Visualiser, "Visualiser", keys::VISUALISER),
+];
+
+impl Screen {
+    pub fn bit(self) -> u8 {
+        SCREENS[self as usize].2
+    }
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub artists: Vec<String>,
+    pub albums: Vec<String>,
+    pub tracks: Vec<Song>,
+    pub lists: [List; 3],
+    pub column: usize,
+    /// Which artist and album the other columns are showing.
+    shown: (Option<String>, Option<String>),
+    loaded: bool,
+}
+
+#[derive(Default)]
+pub struct Playlists {
+    pub names: Vec<String>,
+    pub tracks: Vec<Song>,
+    pub lists: [List; 2],
+    pub column: usize,
+    shown: Option<String>,
+    loaded: bool,
+}
+
+#[derive(Default)]
+pub struct Search {
+    pub text: String,
+    pub typing: bool,
+    pub results: Vec<Song>,
+    pub list: List,
+    done: String,
+}
+
+#[derive(Default)]
+pub struct Filter {
+    pub text: String,
+    pub typing: bool,
+}
+
+pub enum Ask {
+    SaveQueue,
+}
+
+pub enum Sure {
+    Clear,
+    DeletePlaylist(String),
+    Overwrite(String),
+}
+
+pub enum Overlay {
+    Menu { text: String, list: List },
+    Themes { entries: Vec<theme::Entry>, list: List, before: (String, Theme) },
+    Prompt { title: &'static str, text: String, ask: Ask },
+    Confirm { question: String, sure: Sure },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    Tab(Screen),
+    Hint(Action),
+    /// Column and visible row.
+    Row(usize, usize),
+    Seek,
+    Sound,
+    Input,
+    OverlayRow(usize),
+    Overlay,
+}
+
+pub struct Flash {
+    pub text: String,
+    pub warning: bool,
+    until: Instant,
+}
+
+pub struct App {
+    pub addr: Addr,
+    pub client: Option<Client>,
+    pub down: Option<String>,
+    retry: Instant,
+    ping: Instant,
+    pub status: Status,
+    status_at: Instant,
+    pub queue: Vec<Song>,
+    queue_version: u32,
+    pub song: Option<Song>,
+    song_since: Instant,
+    pub screen: Screen,
+    pub queue_list: List,
+    pub filter: Filter,
+    pub library: Library,
+    pub playlists: Playlists,
+    pub search: Search,
+    due: Option<Instant>,
+    pub overlay: Option<Overlay>,
+    pub flash: Option<Flash>,
+    pub keys: KeyMap,
+    pub theme: Theme,
+    pub theme_id: String,
+    theme_time: Option<SystemTime>,
+    theme_check: Instant,
+    art_for: Option<String>,
+    art_theme: Option<Theme>,
+    pub viz: Visualiser,
+    pub strip: bool,
+    active: Instant,
+    pub creds: Option<Credentials>,
+    lastfm_on: bool,
+    pub report: Option<Report>,
+    report_check: Instant,
+    started_scrobbler: Option<Instant>,
+    warned_mpdscribble: bool,
+    pub loved: Option<bool>,
+    pub hits: Vec<(Rect, Hit)>,
+    clicked: Option<(Hit, Instant)>,
+    pub tx: Sender<Msg>,
+    pub quit: bool,
+}
+
+/// Lower-case words to look for.
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split_whitespace().map(str::to_string).collect()
+}
+
+fn has_all(hay: &str, words: &[String]) -> bool {
+    let hay = hay.to_lowercase();
+    words.iter().all(|w| hay.contains(w.as_str()))
+}
+
+fn number(s: &str) -> u32 {
+    s.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)
+}
+
+/// Editing shared by every text box. Returns true if the text changed.
+fn edit(text: &mut String, k: &KeyEvent) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Char('u') if ctrl => text.clear(),
+        KeyCode::Char('w') if ctrl => {
+            let keep = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+            text.truncate(keep);
+        }
+        KeyCode::Backspace => return text.pop().is_some(),
+        KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => text.push(c),
+        _ => return false,
+    }
+    true
+}
+
+impl App {
+    pub fn new(cfg: &Config, problem: Option<String>, tx: Sender<Msg>) -> App {
+        let addr = cfg.addr();
+        let (keys, mut warnings) = KeyMap::build(&cfg.keys);
+        warnings.extend(problem);
+        let found = config::find_fifo();
+        let path = cfg.visualiser.fifo.clone().or(found.as_ref().map(|f| f.0.clone()));
+        let format = cfg.visualiser.format.clone().or(found.and_then(|f| f.1)).unwrap_or("44100:16:2".into());
+        let format = Format::parse(&format).unwrap_or_else(|| {
+            warnings.push(format!("The visualiser can't read the audio format {format}"));
+            Format::parse("44100:16:2").expect("the usual format is valid")
+        });
+        let source = path.filter(|_| addr.is_local()).map(|p| (p, format));
+        if !SCENES.iter().any(|s| s.0 == cfg.visualiser.scene) {
+            warnings.push(format!("There's no visualiser scene called {}", cfg.visualiser.scene));
+        }
+        let now = Instant::now();
+        let mut app = App {
+            addr,
+            client: None,
+            down: None,
+            retry: now,
+            ping: now,
+            status: Status::default(),
+            status_at: now,
+            queue: vec![],
+            queue_version: 0,
+            song: None,
+            song_since: now,
+            screen: Screen::Queue,
+            queue_list: List::default(),
+            filter: Filter::default(),
+            library: Library::default(),
+            playlists: Playlists::default(),
+            search: Search::default(),
+            due: None,
+            overlay: None,
+            flash: None,
+            keys,
+            theme: Theme::default(),
+            theme_id: String::new(),
+            theme_time: None,
+            theme_check: now,
+            art_for: None,
+            art_theme: None,
+            viz: Visualiser::new(source, cfg.visualiser.delay_ms, &cfg.visualiser.scene),
+            strip: cfg.visualiser.strip,
+            active: now,
+            creds: Credentials::load(),
+            lastfm_on: cfg.lastfm.enabled,
+            report: None,
+            report_check: now,
+            started_scrobbler: None,
+            warned_mpdscribble: false,
+            loved: None,
+            hits: vec![],
+            clicked: None,
+            tx,
+            quit: false,
+        };
+        app.use_theme(&cfg.theme);
+        if let Some(w) = warnings.first() {
+            app.warn(w.clone());
+        }
+        app
+    }
+
+    // ---- telling the user things
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.flash = Some(Flash { text: text.into(), warning: false, until: Instant::now() + Duration::from_secs(3) });
+    }
+
+    pub fn warn(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        let time = Duration::from_secs(5 + text.len() as u64 / 25);
+        self.flash = Some(Flash { text, warning: true, until: Instant::now() + time });
+    }
+
+    // ---- mpd
+
+    /// Run something against mpd. Failures are shown, and give None.
+    fn mpd<T>(&mut self, f: impl FnOnce(&mut Client) -> mpd::Result<T>) -> Option<T> {
+        let c = self.client.as_mut()?;
+        match f(c) {
+            Ok(v) => {
+                self.ping = Instant::now();
+                Some(v)
+            }
+            Err(mpd::Error::Refused(m)) => {
+                self.warn(format!("mpd: {m}"));
+                None
+            }
+            Err(mpd::Error::Io(_)) => {
+                self.client = None;
+                self.retry = Instant::now();
+                None
+            }
+        }
+    }
+
+    fn command(&mut self, cmd: &str) -> bool {
+        let ok = self.mpd(|c| c.run(cmd)).is_some();
+        self.refresh_status();
+        ok
+    }
+
+    fn batch(&mut self, cmds: &[String]) -> bool {
+        let ok = self.mpd(|c| c.batch(cmds)).is_some();
+        self.refresh_status();
+        ok
+    }
+
+    fn connect(&mut self) {
+        match Client::connect(&self.addr) {
+            Ok(c) => {
+                self.client = Some(c);
+                self.down = None;
+                self.ping = Instant::now();
+                self.queue_version = 0;
+                self.library.loaded = false;
+                self.playlists.loaded = false;
+                self.refresh_status();
+                self.load_screen();
+            }
+            Err(e) => {
+                self.down = Some(e.to_string());
+                self.status = Status::default();
+                self.song = None;
+                self.retry = Instant::now() + Duration::from_secs(1);
+            }
+        }
+    }
+
+    pub fn elapsed(&self) -> f64 {
+        let e = self.status.elapsed + if self.status.state == Playing::Play { self.status_at.elapsed().as_secs_f64() } else { 0.0 };
+        self.status.duration.map_or(e, |d| e.min(d))
+    }
+
+    fn refresh_status(&mut self) {
+        let Some(new) = self.mpd(|c| c.status()) else { return };
+        let old = std::mem::replace(&mut self.status, new);
+        self.status_at = Instant::now();
+        if self.status.queue_version != self.queue_version || self.status.queue_len != self.queue.len() {
+            self.sync_queue();
+        }
+        if let Some(e) = self.status.error.clone().filter(|e| old.error.as_ref() != Some(e)) {
+            self.warn(format!("mpd: {e}"));
+        }
+        if old.updating && !self.status.updating {
+            self.say("Library updated");
+        }
+        if self.status.song_id != old.song_id || self.song.is_none() || self.status.queue_version != old.queue_version {
+            let song = self.mpd(|c| c.current()).flatten();
+            let changed = song.as_ref().map(|s| &s.file) != self.song.as_ref().map(|s| &s.file);
+            self.song = song;
+            if changed {
+                self.song_since = Instant::now();
+                self.loved = None;
+                self.fetch_loved();
+                self.fetch_art();
+            }
+        }
+    }
+
+    fn sync_queue(&mut self) {
+        let first = self.queue.is_empty();
+        let keep = self.queue_list.selected().and_then(|i| self.queue[i].id);
+        let from = self.queue_version;
+        let Some(changes) = self.mpd(|c| c.songs(&format!("plchanges {from}"))) else { return };
+        if from == 0 {
+            self.queue.clear();
+        }
+        self.queue.truncate(self.status.queue_len);
+        for s in changes {
+            match s.pos {
+                Some(p) if p < self.queue.len() => self.queue[p] = s,
+                Some(p) if p == self.queue.len() => self.queue.push(s),
+                _ => {}
+            }
+        }
+        if self.queue.len() != self.status.queue_len {
+            // Something slipped between the two replies. Fetch the lot.
+            if let Some(all) = self.mpd(|c| c.songs("playlistinfo")) {
+                self.queue = all;
+            }
+        }
+        self.queue_version = self.status.queue_version;
+        self.queue_list.set_len(self.queue.len());
+        if first {
+            self.queue_list.select(self.status.song_pos.unwrap_or(0));
+        } else if let Some(i) = keep.and_then(|id| self.queue.iter().position(|s| s.id == Some(id))) {
+            self.queue_list.select(i);
+        }
+        if self.screen == Screen::Queue {
+            self.refilter();
+        }
+    }
+
+    // ---- themes
+
+    pub fn use_theme(&mut self, id: &str) {
+        self.theme_id = id.to_string();
+        self.theme_time = theme::modified(id);
+        match theme::load(id) {
+            Ok(t) => self.theme = t,
+            // Keep the colours we have: a half-finished edit shouldn't upend the screen.
+            Err(e) => self.warn(e),
+        }
+        if id == theme::ALBUM_ART {
+            if let Some(t) = &self.art_theme {
+                self.theme = t.clone();
+            }
+            self.fetch_art();
+        }
+    }
+
+    fn fetch_art(&mut self) {
+        let Some(song) = &self.song else { return };
+        if self.theme_id != theme::ALBUM_ART || self.art_for.as_ref() == Some(&song.file) {
+            return;
+        }
+        let file = song.file.clone();
+        self.art_for = Some(file.clone());
+        let (addr, tx) = (self.addr.clone(), self.tx.clone());
+        thread::spawn(move || {
+            let theme = art::fetch(&addr, &file).and_then(|d| art::theme_from_image(&d));
+            let _ = tx.send(Msg::Art(file, theme));
+        });
+    }
+
+    // ---- last.fm
+
+    fn fetch_loved(&mut self) {
+        let (Some(creds), Some(s)) = (self.creds.clone(), &self.song) else { return };
+        let (file, title) = (s.file.clone(), s.title.clone());
+        let Some(artist) = s.artists.first().cloned().filter(|_| self.lastfm_on && !title.is_empty()) else { return };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Ok(on) = Api::new(creds).is_loved(&artist, &title) {
+                let _ = tx.send(Msg::Loved { file, on, asked: false });
+            }
+        });
+    }
+
+    fn love(&mut self) {
+        let Some(creds) = self.creds.clone() else {
+            return self.warn("To love tracks, log in to last.fm first. In a terminal, run: downbeat login");
+        };
+        let Some(s) = &self.song else { return self.say("Nothing is playing") };
+        let (file, title) = (s.file.clone(), s.title.clone());
+        let Some(artist) = s.artists.first().cloned().filter(|_| !title.is_empty()) else {
+            return self.warn("This track has no artist or title, so last.fm can't tell what it is");
+        };
+        let on = self.loved != Some(true);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(match Api::new(creds).love(&artist, &title, on) {
+                Ok(()) => Msg::Loved { file, on, asked: true },
+                Err(e) => Msg::Problem(e.to_string()),
+            });
+        });
+    }
+
+    /// Short text for the corner, and whether it needs attention.
+    pub fn lastfm_label(&self) -> (String, bool) {
+        if !self.lastfm_on || self.creds.is_none() {
+            return ("last.fm off".into(), false);
+        }
+        match &self.report {
+            Some(r) if r.state == State::Mpdscribble => ("last.fm paused: mpdscribble is running".into(), true),
+            Some(r) if r.state == State::Login => ("last.fm: log in again".into(), true),
+            Some(r) if r.waiting > 0 => (format!("last.fm: {} waiting", r.waiting), r.state == State::Offline),
+            _ => ("last.fm".into(), false),
+        }
+    }
+
+    fn check_scrobbler(&mut self) {
+        if !self.lastfm_on || self.creds.is_none() {
+            return;
+        }
+        if scrobbler::running().is_none() {
+            let due = self.started_scrobbler.is_none_or(|t| t.elapsed() > Duration::from_secs(20));
+            if due {
+                self.started_scrobbler = Some(Instant::now());
+                if let Err(e) = scrobbler::start_detached() {
+                    self.warn(format!("Couldn't start the scrobbler: {e}"));
+                }
+            }
+            return;
+        }
+        self.report = Report::read();
+        let blocked = self.report.as_ref().is_some_and(|r| r.state == State::Mpdscribble);
+        if blocked && !self.warned_mpdscribble {
+            self.warn("mpdscribble is running, so I'm not scrobbling: every play would count twice. Stop it and I'll take over");
+        }
+        self.warned_mpdscribble = blocked;
+    }
+
+    // ---- lists
+
+    /// The list the arrow keys move in.
+    pub fn list(&mut self) -> Option<&mut List> {
+        Some(match self.screen {
+            Screen::Queue => &mut self.queue_list,
+            Screen::Library => &mut self.library.lists[self.library.column],
+            Screen::Search => &mut self.search.list,
+            Screen::Playlists => &mut self.playlists.lists[self.playlists.column],
+            Screen::Visualiser => return None,
+        })
+    }
+
+    fn refilter(&mut self) {
+        let w = words(&self.filter.text);
+        let pick = |n: usize, f: &dyn Fn(usize) -> bool| (!w.is_empty()).then(|| (0..n).filter(|i| f(*i)).collect());
+        let keep = match (self.screen, self.library.column, self.playlists.column) {
+            (Screen::Queue, ..) => pick(self.queue.len(), &|i| self.queue[i].matches(&w)),
+            (Screen::Library, 0, _) => pick(self.library.artists.len(), &|i| has_all(&self.library.artists[i], &w)),
+            (Screen::Library, 1, _) => pick(self.library.albums.len(), &|i| has_all(&self.library.albums[i], &w)),
+            (Screen::Library, ..) => pick(self.library.tracks.len(), &|i| self.library.tracks[i].matches(&w)),
+            (Screen::Playlists, _, 0) => pick(self.playlists.names.len(), &|i| has_all(&self.playlists.names[i], &w)),
+            (Screen::Playlists, ..) => pick(self.playlists.tracks.len(), &|i| self.playlists.tracks[i].matches(&w)),
+            _ => return,
+        };
+        if let Some(l) = self.list() {
+            l.filter(keep);
+        }
+        self.moved();
+    }
+
+    fn end_filter(&mut self) {
+        if self.filter.typing || !self.filter.text.is_empty() {
+            self.filter = Filter::default();
+            self.refilter();
+        }
+    }
+
+    /// The selection moved: the columns beside it need loading, but not on every step of a held key.
+    fn moved(&mut self) {
+        if matches!(self.screen, Screen::Library | Screen::Playlists) {
+            self.due = Some(Instant::now() + Duration::from_millis(50));
+        }
+    }
+
+    fn load_screen(&mut self) {
+        match self.screen {
+            Screen::Library if !self.library.loaded => self.load_artists(),
+            Screen::Playlists if !self.playlists.loaded => self.load_playlists(),
+            _ => {}
+        }
+    }
+
+    fn load_artists(&mut self) {
+        let Some(p) = self.mpd(|c| c.run("list albumartist")) else { return };
+        let keep = self.library.lists[0].selected().map(|i| self.library.artists[i].clone());
+        let mut names: Vec<String> = p.into_iter().filter(|(k, _)| k == "AlbumArtist").map(|(_, v)| v).collect();
+        names.sort_by_cached_key(|n| (n.is_empty(), n.to_lowercase()));
+        names.dedup();
+        let l = &mut self.library;
+        l.lists[0].set_len(names.len());
+        if let Some(i) = keep.and_then(|k| names.iter().position(|n| *n == k)) {
+            l.lists[0].select(i);
+        }
+        l.artists = names;
+        l.loaded = true;
+        l.shown = (None, None);
+        self.load_beside();
+        if self.screen == Screen::Library {
+            self.refilter();
+        }
+    }
+
+    fn load_playlists(&mut self) {
+        let Some(p) = self.mpd(|c| c.run("listplaylists")) else { return };
+        let keep = self.playlists.lists[0].selected().map(|i| self.playlists.names[i].clone());
+        let mut names: Vec<String> = p.into_iter().filter(|(k, _)| k == "playlist").map(|(_, v)| v).collect();
+        names.sort_by_cached_key(|n| n.to_lowercase());
+        let l = &mut self.playlists;
+        l.lists[0].set_len(names.len());
+        if let Some(i) = keep.and_then(|k| names.iter().position(|n| *n == k)) {
+            l.lists[0].select(i);
+        }
+        l.names = names;
+        l.loaded = true;
+        l.shown = None;
+        self.load_beside();
+        if self.screen == Screen::Playlists {
+            self.refilter();
+        }
+    }
+
+    pub fn artist(&self) -> Option<&String> {
+        self.library.artists.get(self.library.lists[0].selected()?)
+    }
+
+    pub fn album(&self) -> Option<&String> {
+        self.library.albums.get(self.library.lists[1].selected()?)
+    }
+
+    pub fn playlist(&self) -> Option<&String> {
+        self.playlists.names.get(self.playlists.lists[0].selected()?)
+    }
+
+    /// Bring the right-hand columns in line with what's selected on the left.
+    fn load_beside(&mut self) {
+        self.due = None;
+        match self.screen {
+            Screen::Library => {
+                let artist = self.artist().cloned();
+                if self.library.shown.0 != artist || artist.is_none() {
+                    let albums = match &artist {
+                        Some(a) => self.mpd(|c| c.run(&format!("list album albumartist {} group date", quote(a)))),
+                        None => Some(vec![]),
+                    };
+                    let Some(pairs) = albums else { return };
+                    let mut dated: Vec<(String, String)> = Vec::new();
+                    let mut date = String::new();
+                    for (k, v) in pairs {
+                        match k.as_str() {
+                            "Date" => date = v,
+                            "Album" if !dated.iter().any(|d| d.1 == v) => dated.push((date.clone(), v)),
+                            _ => {}
+                        }
+                    }
+                    dated.sort_by_cached_key(|(d, a)| (number(d), a.to_lowercase()));
+                    self.library.albums = dated.into_iter().map(|d| d.1).collect();
+                    self.library.lists[1].restart(self.library.albums.len());
+                    self.library.shown = (artist.clone(), None);
+                }
+                let album = self.album().cloned();
+                if self.library.shown.1 != album || album.is_none() {
+                    let tracks = match (&artist, &album) {
+                        (Some(a), Some(b)) => {
+                            self.mpd(|c| c.songs(&format!("find albumartist {} album {}", quote(a), quote(b))))
+                        }
+                        _ => Some(vec![]),
+                    };
+                    let Some(mut tracks) = tracks else { return };
+                    tracks.sort_by_key(|s| (number(&s.disc), number(&s.track)));
+                    self.library.lists[2].restart(tracks.len());
+                    self.library.tracks = tracks;
+                    self.library.shown.1 = album;
+                }
+            }
+            Screen::Playlists => {
+                let name = self.playlist().cloned();
+                if self.playlists.shown != name || name.is_none() {
+                    let tracks = match &name {
+                        Some(n) => self.mpd(|c| c.songs(&format!("listplaylistinfo {}", quote(n)))),
+                        None => Some(vec![]),
+                    };
+                    self.playlists.tracks = tracks.unwrap_or_default();
+                    self.playlists.lists[1].restart(self.playlists.tracks.len());
+                    self.playlists.shown = name;
+                }
+            }
+            Screen::Search if self.search.text != self.search.done => {
+                let w: Vec<String> = self.search.text.split_whitespace().map(|w| format!("any {}", quote(w))).collect();
+                let results = if w.is_empty() {
+                    Some(vec![])
+                } else {
+                    self.mpd(|c| c.songs(&format!("search {} window 0:500", w.join(" "))))
+                };
+                self.search.results = results.unwrap_or_default();
+                self.search.list.restart(self.search.results.len());
+                self.search.done = self.search.text.clone();
+            }
+            _ => {}
+        }
+    }
+
+    // ---- actions
+
+    fn go(&mut self, screen: Screen) {
+        if screen != self.screen {
+            self.end_filter();
+            self.screen = screen;
+            self.search.typing = screen == Screen::Search && self.search.text.is_empty();
+            self.load_screen();
+        }
+    }
+
+    /// The track under the selection, on whichever screen shows tracks.
+    fn track(&self) -> Option<&Song> {
+        match self.screen {
+            Screen::Queue => self.queue.get(self.queue_list.selected()?),
+            Screen::Library if self.library.column == 2 => self.library.tracks.get(self.library.lists[2].selected()?),
+            Screen::Search => self.search.results.get(self.search.list.selected()?),
+            Screen::Playlists if self.playlists.column == 1 => self.playlists.tracks.get(self.playlists.lists[1].selected()?),
+            _ => None,
+        }
+    }
+
+    /// Commands that add the selection to the queue, and what to call it.
+    fn adding(&self) -> Option<(String, String)> {
+        if let Some(t) = self.track() {
+            return Some((format!("add {}", quote(&t.file)), t.title_or_file().to_string()));
+        }
+        match self.screen {
+            Screen::Library => {
+                let a = self.artist()?;
+                if self.library.column == 0 {
+                    return Some((format!("findadd albumartist {}", quote(a)), or_unknown(a, "artist")));
+                }
+                let b = self.album()?;
+                Some((format!("findadd albumartist {} album {}", quote(a), quote(b)), or_unknown(b, "album")))
+            }
+            Screen::Playlists => self.playlist().map(|n| (format!("load {}", quote(n)), n.clone())),
+            _ => None,
+        }
+    }
+
+    fn open(&mut self) {
+        self.load_beside();
+        let columns = match self.screen {
+            Screen::Library => Some((self.library.column, 2)),
+            Screen::Playlists => Some((self.playlists.column, 1)),
+            _ => None,
+        };
+        if columns.is_some_and(|(at, last)| at < last) {
+            return self.column(1);
+        }
+        let Some(t) = self.track().cloned() else { return };
+        let id = match (self.screen, self.queue.iter().find(|s| s.file == t.file)) {
+            (Screen::Queue, _) => t.id,
+            (_, Some(s)) => s.id,
+            _ => self
+                .mpd(|c| c.run(&format!("addid {}", quote(&t.file))))
+                .and_then(|p| p.iter().find(|(k, _)| k == "Id").and_then(|(_, v)| v.parse().ok())),
+        };
+        if let Some(id) = id {
+            self.command(&format!("playid {id}"));
+        }
+    }
+
+    fn column(&mut self, by: isize) {
+        self.load_beside();
+        let (at, last) = match self.screen {
+            Screen::Library => (self.library.column, 2),
+            Screen::Playlists => (self.playlists.column, 1),
+            _ => return,
+        };
+        let to = at.saturating_add_signed(by).min(last);
+        // Don't walk into an empty column.
+        let empty = match self.screen {
+            Screen::Library => self.library.lists[to].count() == 0,
+            _ => self.playlists.lists[to].count() == 0,
+        };
+        if to == at || (by > 0 && empty) {
+            return;
+        }
+        self.end_filter();
+        if self.screen == Screen::Library {
+            self.library.column = to;
+        } else {
+            self.playlists.column = to;
+        }
+        self.load_beside();
+    }
+
+    fn replace(&mut self) {
+        self.load_beside();
+        // On a track inside an album or playlist, play the whole thing from there.
+        let (load, start) = match self.screen {
+            Screen::Library if self.library.column == 2 => {
+                let cmds: Vec<String> = self.library.tracks.iter().map(|t| format!("add {}", quote(&t.file))).collect();
+                (cmds, self.library.lists[2].selected())
+            }
+            Screen::Playlists if self.playlists.column == 1 => {
+                let Some(n) = self.playlist() else { return };
+                (vec![format!("load {}", quote(n))], self.playlists.lists[1].selected())
+            }
+            _ => (self.adding().map(|a| a.0).into_iter().collect(), Some(0)),
+        };
+        let (false, Some(start)) = (load.is_empty(), start) else { return };
+        let mut cmds = vec!["clear".to_string()];
+        cmds.extend(load);
+        cmds.push(format!("play {start}"));
+        self.batch(&cmds);
+    }
+
+    fn toggle(&mut self, what: &str, now: bool, name: &str) {
+        if self.command(&format!("{what} {}", !now as u8)) {
+            self.say(format!("{name} {}", if now { "off" } else { "on" }));
+        }
+    }
+
+    fn volume(&mut self, by: i32) {
+        match self.status.volume {
+            Some(v) => {
+                let v = (v + by).clamp(0, 100);
+                if self.command(&format!("setvol {v}")) {
+                    self.say(format!("Volume {v}%"));
+                }
+            }
+            None => self.say("This mpd output has no volume control"),
+        }
+    }
+
+    fn seek(&mut self, to: f64) {
+        if self.status.state != Playing::Stop {
+            let end = self.status.duration.map_or(f64::MAX, |d| (d - 0.5).max(0.0));
+            self.command(&format!("seekcur {:.3}", to.clamp(0.0, end)));
+        }
+    }
+
+    fn remember(&mut self, table: Option<&str>, key: &str, v: toml_edit::Value) {
+        if let Err(e) = config::set_value(table, key, v) {
+            self.warn(format!("Changed for now, but I couldn't save it: {e}"));
+        }
+    }
+
+    pub fn act(&mut self, a: Action) {
+        use Action::*;
+        let last = self.list().map_or(0, |l| l.count().saturating_sub(1));
+        let page = self.list().map_or(0, |l| l.height.saturating_sub(2).max(1)) as isize;
+        let mut step = |by: isize| {
+            if let Some(l) = self.list() {
+                l.step(by);
+            }
+            self.moved();
+        };
+        match a {
+            Up => step(-1),
+            Down => step(1),
+            PageUp => step(-page),
+            PageDown => step(page),
+            Top => step(-(last as isize)),
+            Bottom => step(last as isize),
+            Menu => {
+                self.overlay = Some(Overlay::Menu { text: String::new(), list: List::default() });
+                self.menu_changed();
+            }
+            Quit => self.quit = true,
+            PlayPause => {
+                match self.status.state {
+                    Playing::Play => self.command("pause 1"),
+                    Playing::Pause => self.command("pause 0"),
+                    Playing::Stop if self.queue.is_empty() => {
+                        return self.say("The queue is empty. Add something from the library first");
+                    }
+                    Playing::Stop => self.command("play"),
+                };
+            }
+            Stop => {
+                self.command("stop");
+            }
+            Next | Previous => {
+                if self.status.state == Playing::Stop {
+                    return self.say("Nothing is playing");
+                }
+                self.command(if a == Next { "next" } else { "previous" });
+            }
+            Forward => self.seek(self.elapsed() + 5.0),
+            Back => self.seek(self.elapsed() - 5.0),
+            Louder => self.volume(5),
+            Quieter => self.volume(-5),
+            Repeat => self.toggle("repeat", self.status.repeat, "Repeat"),
+            Shuffle => self.toggle("random", self.status.random, "Shuffle"),
+            Single => self.toggle("single", self.status.single, "Stop after each track"),
+            Consume => self.toggle("consume", self.status.consume, "Remove once played"),
+            Love => self.love(),
+            Themes => {
+                let entries = theme::list();
+                let mut list = List::default();
+                list.set_len(entries.len());
+                list.select(entries.iter().position(|e| e.id == self.theme_id).unwrap_or(0));
+                self.overlay = Some(Overlay::Themes { entries, list, before: (self.theme_id.clone(), self.theme.clone()) });
+            }
+            Scene => {
+                let name = self.viz.next_scene();
+                self.say(if self.viz_visible() { name.to_string() } else { format!("Visualiser scene: {name}") });
+                self.remember(Some("visualiser"), "scene", self.viz.scene_id().into());
+            }
+            Strip => {
+                self.strip = !self.strip;
+                self.remember(Some("visualiser"), "strip", self.strip.into());
+            }
+            ToQueue => self.go(Screen::Queue),
+            ToLibrary => self.go(Screen::Library),
+            ToSearch => self.go(Screen::Search),
+            ToPlaylists => self.go(Screen::Playlists),
+            ToVisualiser => self.go(Screen::Visualiser),
+            NextScreen => self.go(SCREENS[(self.screen as usize + 1) % 5].0),
+            PrevScreen => self.go(SCREENS[(self.screen as usize + 4) % 5].0),
+            Left => self.column(-1),
+            Right => self.column(1),
+            Open => self.open(),
+            Add => {
+                self.load_beside();
+                if let Some((cmd, name)) = self.adding() {
+                    let before = self.status.queue_len;
+                    if self.command(&cmd) {
+                        let n = self.status.queue_len.saturating_sub(before);
+                        self.say(if n == 1 { format!("Added {name}") } else { format!("Added {name}: {n} tracks") });
+                        if self.track().is_some() {
+                            // Ready to add the one after.
+                            self.act(Down);
+                        }
+                    }
+                }
+            }
+            Replace => self.replace(),
+            Filter if self.screen == Screen::Search => self.search.typing = true,
+            Filter => self.filter.typing = true,
+            Remove => {
+                if let Some(id) = self.track().and_then(|t| t.id) {
+                    self.command(&format!("deleteid {id}"));
+                }
+            }
+            MoveUp | MoveDown => {
+                if !self.filter.text.is_empty() {
+                    return self.say("Clear the filter to move tracks");
+                }
+                let Some((i, id)) = self.queue_list.selected().and_then(|i| Some((i, self.queue[i].id?))) else { return };
+                let to = i.saturating_add_signed(if a == MoveUp { -1 } else { 1 });
+                if to != i && to < self.queue.len() {
+                    self.command(&format!("moveid {id} {to}"));
+                }
+            }
+            ToPlaying => match self.status.song_pos {
+                Some(p) => {
+                    self.end_filter();
+                    self.queue_list.select(p);
+                }
+                None => self.say("Nothing is playing"),
+            },
+            Clear if self.queue.is_empty() => self.say("The queue is already empty"),
+            Clear => {
+                self.overlay = Some(Overlay::Confirm {
+                    question: format!("Clear all {} tracks from the queue?", self.queue.len()),
+                    sure: Sure::Clear,
+                })
+            }
+            SaveQueue if self.queue.is_empty() => self.say("The queue is empty, so there's nothing to save"),
+            SaveQueue => {
+                self.overlay = Some(Overlay::Prompt { title: "Save the queue as", text: String::new(), ask: Ask::SaveQueue })
+            }
+            DeletePlaylist => {
+                if let Some(n) = self.playlist().cloned() {
+                    self.overlay = Some(Overlay::Confirm {
+                        question: format!("Delete the playlist {n}? This can't be undone."),
+                        sure: Sure::DeletePlaylist(n),
+                    });
+                }
+            }
+            Update => {
+                if self.command("update") {
+                    self.say("Looking for new music…");
+                }
+            }
+        }
+    }
+
+    fn sure(&mut self, s: Sure) {
+        match s {
+            Sure::Clear => {
+                self.command("clear");
+            }
+            Sure::DeletePlaylist(n) => {
+                if self.command(&format!("rm {}", quote(&n))) {
+                    self.say(format!("Deleted {n}"));
+                    self.playlists.column = 0;
+                    self.load_playlists();
+                }
+            }
+            Sure::Overwrite(n) => {
+                if self.batch(&[format!("rm {}", quote(&n)), format!("save {}", quote(&n))]) {
+                    self.say(format!("Saved as {n}"));
+                }
+            }
+        }
+    }
+
+    fn save_queue(&mut self, name: String) {
+        // mpd keeps playlists as files, so these can't be in the name.
+        if name.contains(['/', '\n', '\r']) {
+            return self.warn("A playlist name can't contain a /");
+        }
+        self.load_playlists();
+        if self.playlists.names.contains(&name) {
+            self.overlay =
+                Some(Overlay::Confirm { question: format!("Replace the playlist {name}?"), sure: Sure::Overwrite(name) });
+        } else if self.command(&format!("save {}", quote(&name))) {
+            self.playlists.loaded = false;
+            self.say(format!("Saved as {name}"));
+        }
+    }
+
+    // ---- the menu
+
+    pub fn menu_items(&self, text: &str) -> Vec<Action> {
+        let w = words(text);
+        let here = self.screen.bit();
+        let mut v: Vec<Action> = Action::all()
+            .filter(|a| a.screens() & here != 0 && *a != Action::Menu)
+            // Moving about is easier to do than to choose from a menu.
+            .filter(|a| !w.is_empty() || !matches!(a, Action::Up | Action::Down | Action::PageUp | Action::PageDown))
+            .filter(|a| has_all(&format!("{} {}", a.label(), a.name().replace('_', " ")), &w))
+            .collect();
+        // What only this screen can do comes first.
+        v.sort_by_key(|a| a.screens().count_ones());
+        v
+    }
+
+    fn menu_changed(&mut self) {
+        let Some(Overlay::Menu { text, .. }) = &self.overlay else { return };
+        let n = self.menu_items(text).len();
+        if let Some(Overlay::Menu { list, .. }) = &mut self.overlay {
+            list.restart(n);
+        }
+    }
+
+    fn preview(&mut self) {
+        let Some(Overlay::Themes { entries, list, .. }) = &self.overlay else { return };
+        if let Some(id) = list.selected().map(|i| entries[i].id.clone()) {
+            self.use_theme(&id);
+        }
+    }
+
+    /// Enter, or a click, on the overlay's selected row.
+    fn choose(&mut self) {
+        match self.overlay.take() {
+            Some(Overlay::Menu { text, list }) => {
+                if let Some(a) = list.selected().and_then(|i| self.menu_items(&text).get(i).copied()) {
+                    self.act(a);
+                }
+            }
+            Some(Overlay::Themes { .. }) => {
+                self.say(format!("Theme: {}", self.theme.name));
+                self.remember(None, "theme", self.theme_id.as_str().into());
+            }
+            Some(Overlay::Prompt { text, ask: Ask::SaveQueue, .. }) if !text.trim().is_empty() => {
+                self.save_queue(text.trim().to_string())
+            }
+            Some(Overlay::Confirm { sure, .. }) => self.sure(sure),
+            other => self.overlay = other,
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(Overlay::Themes { before: (id, theme), .. }) = self.overlay.take() {
+            self.theme_time = theme::modified(&id);
+            self.theme_id = id;
+            self.theme = theme;
+        }
+    }
+
+    fn overlay_key(&mut self, k: KeyEvent) {
+        let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+        if k.code == KeyCode::Esc || ctrl_c {
+            return self.cancel();
+        }
+        if k.code == KeyCode::Enter {
+            return self.choose();
+        }
+        let step = match k.code {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -8,
+            KeyCode::PageDown => 8,
+            _ => 0,
+        };
+        match &mut self.overlay {
+            Some(Overlay::Menu { text, list }) => {
+                if step != 0 {
+                    list.step(step);
+                } else if edit(text, &k) {
+                    self.menu_changed();
+                }
+            }
+            Some(Overlay::Themes { list, .. }) => match k.code {
+                KeyCode::Char('e') => self.copy_theme(),
+                KeyCode::Char('q') => self.cancel(),
+                _ => {
+                    let step = match k.code {
+                        KeyCode::Char('j') => 1,
+                        KeyCode::Char('k') => -1,
+                        _ => step,
+                    };
+                    if step != 0 {
+                        list.step(step);
+                        self.preview();
+                    }
+                }
+            },
+            Some(Overlay::Prompt { text, .. }) => {
+                edit(text, &k);
+            }
+            Some(Overlay::Confirm { .. }) => match k.code {
+                KeyCode::Char('y') => self.choose(),
+                KeyCode::Char('n' | 'q') => self.cancel(),
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
+    fn copy_theme(&mut self) {
+        match theme::copy(&self.theme, &self.theme_id.clone()) {
+            Ok((id, path)) => {
+                self.overlay = None;
+                self.use_theme(&id);
+                self.remember(None, "theme", id.as_str().into());
+                let where_ = config::tilde(&path);
+                self.flash = Some(Flash {
+                    text: format!("Your copy is {where_}. Open it in an editor: each save shows here"),
+                    warning: false,
+                    until: Instant::now() + Duration::from_secs(20),
+                });
+            }
+            Err(e) => self.warn(format!("Couldn't save a copy: {e}")),
+        }
+    }
+
+    // ---- input
+
+    fn key(&mut self, k: KeyEvent) {
+        if self.overlay.is_some() {
+            return self.overlay_key(k);
+        }
+        let typing = if self.screen == Screen::Search { self.search.typing } else { self.filter.typing };
+        if typing {
+            return self.typing_key(k);
+        }
+        if k.code == KeyCode::Esc {
+            return self.end_filter();
+        }
+        if let Some(a) = self.keys.find(k, self.screen.bit()) {
+            self.act(a);
+        }
+    }
+
+    fn typing_key(&mut self, k: KeyEvent) {
+        let searching = self.screen == Screen::Search;
+        match k.code {
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+            KeyCode::Esc if searching => self.search.typing = false,
+            KeyCode::Esc => self.end_filter(),
+            KeyCode::Enter if searching => {
+                self.load_beside();
+                self.search.typing = false;
+            }
+            KeyCode::Enter => {
+                self.filter.typing = false;
+                self.act(Action::Open);
+            }
+            KeyCode::Tab => self.act(Action::NextScreen),
+            KeyCode::BackTab => self.act(Action::PrevScreen),
+            KeyCode::Up if searching && self.search.list.row() == 0 => {}
+            KeyCode::Down if searching => {
+                self.load_beside();
+                self.search.typing = false;
+            }
+            KeyCode::Up => self.act(Action::Up),
+            KeyCode::Down => self.act(Action::Down),
+            KeyCode::PageUp => self.act(Action::PageUp),
+            KeyCode::PageDown => self.act(Action::PageDown),
+            _ if searching => {
+                if edit(&mut self.search.text, &k) {
+                    self.due = Some(Instant::now() + Duration::from_millis(120));
+                }
+            }
+            _ => {
+                if edit(&mut self.filter.text, &k) {
+                    self.refilter();
+                }
+            }
+        }
+    }
+
+    fn paste(&mut self, s: &str) {
+        for c in s.chars().filter(|c| !c.is_control()) {
+            let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            // Only into a text box: pasted text must never act as keys.
+            match &self.overlay {
+                Some(Overlay::Menu { .. } | Overlay::Prompt { .. }) => self.overlay_key(k),
+                None if self.filter.typing || (self.screen == Screen::Search && self.search.typing) => self.typing_key(k),
+                _ => {}
+            }
+        }
+    }
+
+    fn mouse(&mut self, m: MouseEvent) {
+        let hit = self.hits.iter().rev().find(|(r, _)| r.contains((m.column, m.row).into())).map(|(r, h)| (*r, *h));
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let by = if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
+                match &mut self.overlay {
+                    Some(Overlay::Menu { list, .. }) => list.step(by),
+                    Some(Overlay::Themes { list, .. }) => {
+                        list.step(by.signum());
+                        self.preview();
+                    }
+                    Some(_) => {}
+                    None => match hit {
+                        Some((_, Hit::Sound | Hit::Seek)) => self.volume(if by < 0 { 5 } else { -5 }),
+                        _ => {
+                            if let Some((_, Hit::Row(col, _))) = hit {
+                                self.to_column(col);
+                            }
+                            if let Some(l) = self.list() {
+                                l.step(by);
+                            }
+                            self.moved();
+                        }
+                    },
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) if self.overlay.is_none() => self.act(Action::Menu),
+            MouseEventKind::Drag(MouseButton::Left) if self.overlay.is_none() => {
+                if let Some((r, Hit::Seek)) = hit {
+                    self.seek_to(r, m.column);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let double = hit.is_some_and(|(_, h)| {
+                    self.clicked.as_ref().is_some_and(|(c, t)| *c == h && t.elapsed() < Duration::from_millis(450))
+                });
+                self.clicked = hit.filter(|_| !double).map(|h| (h.1, Instant::now()));
+                self.click(hit, m.column, double);
+            }
+            _ => {}
+        }
+    }
+
+    fn seek_to(&mut self, bar: Rect, column: u16) {
+        if let Some(d) = self.status.duration {
+            self.seek(d * (column - bar.x) as f64 / bar.width.max(1) as f64);
+        }
+    }
+
+    fn to_column(&mut self, col: usize) {
+        let at = match self.screen {
+            Screen::Library => self.library.column,
+            Screen::Playlists => self.playlists.column,
+            _ => return,
+        };
+        if at != col {
+            self.end_filter();
+            self.load_beside();
+            match self.screen {
+                Screen::Library => self.library.column = col,
+                _ => self.playlists.column = col,
+            }
+        }
+    }
+
+    fn click(&mut self, hit: Option<(Rect, Hit)>, column: u16, double: bool) {
+        if self.overlay.is_some() {
+            match hit {
+                Some((_, Hit::OverlayRow(row))) => {
+                    let theme = match &mut self.overlay {
+                        Some(Overlay::Menu { list, .. }) => {
+                            list.go(row);
+                            false
+                        }
+                        Some(Overlay::Themes { list, .. }) => {
+                            list.go(row);
+                            true
+                        }
+                        _ => return,
+                    };
+                    if theme {
+                        self.preview();
+                    }
+                    if !theme || double {
+                        self.choose();
+                    }
+                }
+                Some((_, Hit::Overlay)) => {}
+                _ => self.cancel(),
+            }
+            return;
+        }
+        match hit {
+            Some((_, Hit::Tab(s))) => self.go(s),
+            Some((_, Hit::Hint(a))) => self.act(a),
+            Some((r, Hit::Seek)) => self.seek_to(r, column),
+            Some((_, Hit::Input)) => self.search.typing = true,
+            Some((_, Hit::Row(col, row))) => {
+                self.search.typing = false;
+                self.to_column(col);
+                if let Some(l) = self.list() {
+                    if row < l.count() {
+                        l.go(row);
+                        self.moved();
+                        if double {
+                            self.act(Action::Open);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle(&mut self, m: Msg) {
+        match m {
+            Msg::Input(e) => {
+                match e {
+                    Event::Key(k) if k.kind != KeyEventKind::Release => {
+                        self.active = Instant::now();
+                        self.key(k);
+                    }
+                    Event::Mouse(m) => {
+                        self.active = Instant::now();
+                        self.mouse(m);
+                    }
+                    Event::Paste(s) => self.paste(&s),
+                    _ => {}
+                }
+            }
+            Msg::Changed(what) => {
+                if self.client.is_none() {
+                    return self.connect();
+                }
+                let what: HashSet<&str> = what.iter().map(String::as_str).collect();
+                if what.contains("database") {
+                    self.library.loaded = false;
+                    self.search.done = "\n".into();
+                }
+                if what.contains("stored_playlist") || what.contains("database") {
+                    self.playlists.loaded = false;
+                }
+                self.refresh_status();
+                self.load_screen();
+                if self.screen == Screen::Search {
+                    self.load_beside();
+                }
+            }
+            Msg::Art(file, theme) => {
+                if self.song.as_ref().is_some_and(|s| s.file == file) {
+                    let theme = theme.unwrap_or_else(|| Theme { name: "Album art".into(), ..Theme::default() });
+                    self.art_theme = Some(theme.clone());
+                    if self.theme_id == theme::ALBUM_ART {
+                        self.theme = theme;
+                    }
+                }
+            }
+            Msg::Loved { file, on, asked } => {
+                if self.song.as_ref().is_some_and(|s| s.file == file) && (asked || self.loved.is_none()) {
+                    self.loved = Some(on);
+                }
+                if asked {
+                    self.say(if on { "Loved on last.fm" } else { "No longer loved on last.fm" });
+                }
+            }
+            Msg::Problem(p) => self.warn(p),
+        }
+    }
+
+    // ---- time passing
+
+    pub fn viz_visible(&self) -> bool {
+        self.screen == Screen::Visualiser || self.strip
+    }
+
+    /// The visualiser has the whole screen to itself when nobody is touching anything.
+    pub fn bare(&self) -> bool {
+        self.screen == Screen::Visualiser
+            && self.overlay.is_none()
+            && self.flash.is_none()
+            && self.down.is_none()
+            && self.status.state == Playing::Play
+            && self.active.elapsed() > Duration::from_secs(3)
+            && self.song_since.elapsed() > Duration::from_secs(6)
+    }
+
+    pub fn animating(&self) -> bool {
+        self.viz_visible() && (self.status.state == Playing::Play || self.status_at.elapsed() < Duration::from_secs(2))
+    }
+
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        if self.client.is_none() && now >= self.retry {
+            self.connect();
+        }
+        if self.ping.elapsed() > Duration::from_secs(20) {
+            // mpd hangs up on clients that go quiet for a minute.
+            self.refresh_status();
+        }
+        if self.due.is_some_and(|d| now >= d) {
+            self.load_beside();
+        }
+        if self.flash.as_ref().is_some_and(|f| now >= f.until) {
+            self.flash = None;
+        }
+        if now >= self.theme_check {
+            self.theme_check = now + Duration::from_millis(250);
+            let m = theme::modified(&self.theme_id);
+            if m != self.theme_time {
+                let id = self.theme_id.clone();
+                let warned = self.flash.as_ref().is_some_and(|f| f.warning);
+                self.use_theme(&id);
+                if warned && theme::load(&id).is_ok() {
+                    self.flash = None;
+                }
+            }
+        }
+        if now >= self.report_check {
+            self.report_check = now + Duration::from_secs(2);
+            if self.creds.is_none() {
+                self.creds = Credentials::load();
+            }
+            self.check_scrobbler();
+        }
+        self.viz.listen(self.viz_visible());
+    }
+
+    pub fn until_due(&self) -> Duration {
+        let soon = self.due.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
+        soon.min(Duration::from_millis(250))
+    }
+}
+
+pub fn or_unknown(s: &str, what: &str) -> String {
+    if s.is_empty() { format!("(no {what})") } else { s.to_string() }
+}

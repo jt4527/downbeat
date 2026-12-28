@@ -1,0 +1,13 @@
+name = "Ember"
+background = "#17100e"
+text = "#f0ddd0"
+dim = "#94796b"
+accent = "#ff8a4c"
+selection = "#46261a"
+selection_text = "#fff4ec"
+playing = "#ffc857"
+progress = "#ff6b35"
+border = "#3b241b"
+love = "#ff5470"
+warning = "#ffd166"
+visualiser = ["#7a1f1f", "#e0402a", "#ff8a4c", "#ffe08a"]

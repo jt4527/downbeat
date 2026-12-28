@@ -1,0 +1,13 @@
+name = "Midnight"
+background = "#0f111a"
+text = "#d5daf0"
+dim = "#6f789b"
+accent = "#82aaff"
+selection = "#26304f"
+selection_text = "#ffffff"
+playing = "#7fdbca"
+progress = "#82aaff"
+border = "#2a3150"
+love = "#ff6b8b"
+warning = "#ffcb6b"
+visualiser = ["#2b4acb", "#7c5cff", "#ff5fa2", "#ffcb6b"]

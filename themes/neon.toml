@@ -1,0 +1,13 @@
+name = "Neon"
+background = "#0a0612"
+text = "#ece6ff"
+dim = "#8172a8"
+accent = "#ff3fd8"
+selection = "#3a1466"
+selection_text = "#ffffff"
+playing = "#22e6ff"
+progress = "#ff3fd8"
+border = "#321a55"
+love = "#ff4f7b"
+warning = "#fff05a"
+visualiser = ["#5b1fff", "#ff2fd0", "#22e6ff", "#f6ff7a"]

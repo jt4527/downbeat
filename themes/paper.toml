@@ -1,0 +1,13 @@
+name = "Paper"
+background = "#f6f2e8"
+text = "#35322c"
+dim = "#79736a"
+accent = "#a8442f"
+selection = "#e0d8c4"
+selection_text = "#1c1a16"
+playing = "#1f6f63"
+progress = "#a8442f"
+border = "#d2cab8"
+love = "#c22f4d"
+warning = "#8a5a00"
+visualiser = ["#2f6f8f", "#1f8a70", "#d98324", "#b8382b"]

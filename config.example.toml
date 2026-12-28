@@ -1,0 +1,34 @@
+# downbeat settings. Everything here is optional.
+# Copy to ~/.config/downbeat/config.toml and change what you like.
+
+# Pick one with t in the player, which saves it here.
+theme = "midnight"
+
+[mpd]
+# Normally found by itself: MPD_HOST and MPD_PORT, then mpd's own socket,
+# then localhost:6600.
+# host = "localhost"
+# port = 6600
+# password = "..."
+
+[visualiser]
+# mirror, fireworks, warp, plasma, pulse or horizon
+scene = "mirror"
+# Show it under the other screens too.
+strip = false
+# Lower this if your terminal struggles.
+fps = 40
+# If the picture runs ahead of the sound, hold it back by this much.
+delay_ms = 0
+# Normally read from mpd.conf.
+# fifo = "/tmp/mpd.fifo"
+# format = "44100:16:2"
+
+[lastfm]
+enabled = true
+
+[keys]
+# action = "key" or ["key", "another"]. An empty string removes the key.
+# `downbeat keys` lists every action and its key.
+# play_pause = "p"
+# next = ["n", ">", "ctrl+right"]

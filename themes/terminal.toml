@@ -1,0 +1,14 @@
+# Uses your terminal's own sixteen colours and background.
+name = "Terminal"
+background = "none"
+text = "none"
+dim = "bright-black"
+accent = "blue"
+selection = "blue"
+selection_text = "black"
+playing = "green"
+progress = "cyan"
+border = "bright-black"
+love = "red"
+warning = "yellow"
+visualiser = ["blue", "magenta", "cyan", "white"]

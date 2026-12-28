@@ -1,0 +1,13 @@
+name = "Moss"
+background = "#0f1512"
+text = "#d6e4d6"
+dim = "#728a78"
+accent = "#8fce8a"
+selection = "#23392b"
+selection_text = "#f4fff2"
+playing = "#e3d26f"
+progress = "#8fce8a"
+border = "#233229"
+love = "#ef7a85"
+warning = "#e8b45a"
+visualiser = ["#1f5c4a", "#3fa66b", "#a8d65c", "#f3ee9a"]

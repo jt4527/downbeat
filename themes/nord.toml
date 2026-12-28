@@ -1,0 +1,13 @@
+name = "Nord"
+background = "#2e3440"
+text = "#d8dee9"
+dim = "#8b96ab"
+accent = "#88c0d0"
+selection = "#434c5e"
+selection_text = "#eceff4"
+playing = "#a3be8c"
+progress = "#81a1c1"
+border = "#434c5e"
+love = "#dd7a86"
+warning = "#ebcb8b"
+visualiser = ["#5e81ac", "#88c0d0", "#a3be8c", "#ebcb8b"]
