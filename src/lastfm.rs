@@ -19,9 +19,19 @@ pub struct Play {
     pub album_artist: String,
     #[serde(default)]
     pub track: String,
+    /// Zero for radio, which doesn't say.
     pub duration: u32,
     /// When it began, in Unix time.
     pub started: u64,
+    #[serde(default)]
+    pub radio: bool,
+}
+
+impl Play {
+    /// Empty when unknown, and empty values aren't sent.
+    fn duration_text(&self) -> String {
+        if self.duration == 0 { String::new() } else { self.duration.to_string() }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -154,7 +164,7 @@ impl Api {
     }
 
     pub fn now_playing(&self, p: &Play) -> Result<(), Error> {
-        let d = p.duration.to_string();
+        let d = p.duration_text();
         self.call(
             "track.updateNowPlaying",
             &[
@@ -180,7 +190,9 @@ impl Api {
                 ("album", s.album.clone()),
                 ("albumArtist", s.album_artist.clone()),
                 ("trackNumber", s.track.clone()),
-                ("duration", s.duration.to_string()),
+                ("duration", s.duration_text()),
+                // last.fm asks to be told when a station chose the track, not the listener.
+                ("chosenByUser", if s.radio { "0".into() } else { String::new() }),
                 ("timestamp", s.started.to_string()),
             ] {
                 p.push((format!("{k}[{i}]"), v));

@@ -62,7 +62,9 @@ works as it is:
 
     cp ~/.config/pyradio/stations.csv ~/.config/downbeat/
 
-Radio isn't scrobbled, but you can still love a track with `f`.
+Radio is scrobbled too. Stations don't say how long a track is, so one counts if
+you hear it from start to finish, or for four minutes. The one already playing when
+you tune in usually won't. To turn this off, press Space and type "radio".
 
 SomaFM is paid for by its listeners: https://somafm.com/support/
 

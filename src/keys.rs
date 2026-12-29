@@ -43,6 +43,7 @@ actions! {
     Random        "random"         "Add random songs, albums or artists" "random"   ALL, ["`"];
     ReplayGain    "replaygain"     "ReplayGain: level out the volume"    "replaygain" ALL, [];
     Love          "love"           "Love this track on last.fm (or undo)" "love"    ALL, ["f"];
+    ScrobbleRadio "scrobble_radio" "Scrobble radio tracks: on or off"    "scrobble radio" ALL, [];
     Themes        "themes"         "Choose a theme"                      "themes"   ALL, ["t"];
     Scene         "scene"          "Next visualiser scene"               "scene"    ALL, ["v"];
     Strip         "strip"          "Show the visualiser under the lists" "strip"    LISTS, ["V"];

@@ -29,6 +29,8 @@ delay_ms = 0
 
 [lastfm]
 enabled = true
+# Scrobble what you hear on the radio too.
+radio = true
 
 [keys]
 # action = "key" or ["key", "another"]. An empty string removes the key.

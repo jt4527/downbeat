@@ -109,11 +109,13 @@ impl Default for VisConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct LastfmConfig {
     pub enabled: bool,
+    /// Scrobble internet radio too.
+    pub radio: bool,
 }
 
 impl Default for LastfmConfig {
     fn default() -> Self {
-        LastfmConfig { enabled: true }
+        LastfmConfig { enabled: true, radio: true }
     }
 }
 

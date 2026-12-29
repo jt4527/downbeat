@@ -177,6 +177,7 @@ pub struct App {
     active: Instant,
     pub creds: Option<Credentials>,
     lastfm_on: bool,
+    scrobble_radio: bool,
     pub report: Option<Report>,
     report_check: Instant,
     started_scrobbler: Option<Instant>,
@@ -280,6 +281,7 @@ impl App {
             active: now,
             creds: Credentials::load(),
             lastfm_on: cfg.lastfm.enabled,
+            scrobble_radio: cfg.lastfm.radio,
             report: None,
             report_check: now,
             started_scrobbler: None,
@@ -536,7 +538,14 @@ impl App {
         if !self.lastfm_on || self.creds.is_none() {
             return;
         }
-        if scrobbler::running().is_none() {
+        let running = scrobbler::running();
+        if running.is_some_and(scrobbler::outdated) {
+            // You've updated downbeat: have the new version take over.
+            scrobbler::stop();
+            self.started_scrobbler = None;
+            return;
+        }
+        if running.is_none() {
             let due = self.started_scrobbler.is_none_or(|t| t.elapsed() > Duration::from_secs(20));
             if due {
                 self.started_scrobbler = Some(Instant::now());
@@ -1021,6 +1030,12 @@ impl App {
                     });
                 }
             }
+            ScrobbleRadio => {
+                self.scrobble_radio = !self.scrobble_radio;
+                let on = self.scrobble_radio;
+                self.say(if on { "Radio tracks will be scrobbled" } else { "Radio tracks won't be scrobbled" });
+                self.remember(Some("lastfm"), "radio", on.into());
+            }
             Love => self.love(),
             Themes => {
                 let entries = theme::list();
@@ -1219,6 +1234,7 @@ impl App {
     pub fn menu_label(&self, a: Action) -> String {
         match a {
             Action::ReplayGain if !self.replay_gain.is_empty() => format!("ReplayGain: {} (Enter for the next mode)", self.replay_gain),
+            Action::ScrobbleRadio => format!("Scrobble radio tracks: {}", if self.scrobble_radio { "on" } else { "off" }),
             _ => a.label().to_string(),
         }
     }

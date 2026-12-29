@@ -35,17 +35,31 @@ struct Current {
     playing: bool,
     elapsed: f64,
     seen: f64,
+    /// On the radio, the title is all that tells one track from the next.
+    title: String,
+    /// Radio only: heard without a break since the moment it began.
+    whole: bool,
 }
 
 /// Decides when a track has been listened to.
 #[derive(Default)]
 pub struct Tracker {
     current: Option<Current>,
+    /// Whether to count internet radio.
+    pub radio: bool,
 }
 
 /// last.fm's rule: half the track or four minutes, whichever is sooner.
-fn needed(duration: u32) -> f64 {
-    (duration as f64 / 2.0).min(240.0)
+/// A radio track's length isn't known, so only four minutes is sure to be enough.
+fn needed(p: &Play) -> f64 {
+    if p.radio { 240.0 } else { (p.duration as f64 / 2.0).min(240.0) }
+}
+
+/// What to tell last.fm about a radio track, if it is one: stations announce themselves this way too.
+fn on_air(song: &Song, started: u64) -> Option<Play> {
+    let (artist, title) = song.credits()?;
+    let station = artist.eq_ignore_ascii_case(&song.name) || artist.eq_ignore_ascii_case("SomaFM");
+    (!station).then(|| Play { artist, title, album: song.album.clone(), started, radio: true, ..Play::default() })
 }
 
 impl Tracker {
@@ -54,10 +68,12 @@ impl Tracker {
         let mut events = Vec::new();
         let mut position = 0.0;
         if let Some(c) = &mut self.current {
+            // Switched off partway through a track: that one doesn't count either.
+            c.play = c.play.take().filter(|p| self.radio || !p.radio);
             let passed = if c.playing { (now - c.seen).max(0.0) } else { 0.0 };
             c.listened += passed;
             position = c.elapsed + passed;
-            if let Some(p) = c.play.as_ref().filter(|p| !c.counted && c.listened >= needed(p.duration)) {
+            if let Some(p) = c.play.as_ref().filter(|p| !c.counted && c.listened >= needed(p)) {
                 events.push(Event::Listened(p.clone()));
                 c.counted = true;
             }
@@ -69,14 +85,26 @@ impl Tracker {
         let length = status.duration.or(song.duration).unwrap_or(0.0);
         // Back at the start after finishing, or after it already counted: a new listen.
         let again = |c: &Current| status.elapsed < 3.0 && position - status.elapsed > 3.0 && (c.counted || position >= length - 3.0);
-        let same = self.current.as_ref().is_some_and(|c| c.id == status.song_id && c.file == song.file && !again(c));
+        let stream = song.is_stream();
+        let here = |c: &Current| c.id == status.song_id && c.file == song.file;
+        let same = self.current.as_ref().is_some_and(|c| {
+            here(c) && if stream { c.title == song.title } else { !again(c) }
+        });
         if !same {
+            // The same station moved on to its next track, so the last one was heard to the end.
+            let next = self.current.as_ref().filter(|c| stream && here(c) && c.playing && !c.title.is_empty());
+            let whole = next.is_some();
+            if let Some(p) = next.filter(|c| c.whole && !c.counted && c.listened > 30.0).and_then(|c| c.play.clone()) {
+                events.push(Event::Listened(p));
+            }
             let artist = song.artists.first().unwrap_or(&song.album_artist);
-            let usable = length > 30.0 && !artist.is_empty() && !song.title.is_empty() && !song.file.contains("://");
+            let usable = length > 30.0 && !artist.is_empty() && !song.title.is_empty() && !stream;
             self.current = Some(Current {
                 id: status.song_id,
                 file: song.file.clone(),
-                play: usable.then(|| Play {
+                title: song.title.clone(),
+                whole,
+                play: if stream { on_air(song, unix).filter(|_| self.radio) } else { usable.then(|| Play {
                     artist: artist.clone(),
                     title: song.title.clone(),
                     album: song.album.clone(),
@@ -84,7 +112,8 @@ impl Tracker {
                     track: song.track.clone(),
                     duration: length.round() as u32,
                     started: unix.saturating_sub(status.elapsed as u64),
-                }),
+                    radio: false,
+                }) },
                 listened: 0.0,
                 announced: false,
                 counted: false,
@@ -95,6 +124,8 @@ impl Tracker {
         }
         if let Some(c) = &mut self.current {
             c.playing = status.state == Playing::Play;
+            // After a pause the station may have moved on, so the end proves nothing.
+            c.whole &= c.playing;
             c.elapsed = status.elapsed;
             c.seen = now;
             if c.playing && !c.announced {
@@ -108,7 +139,7 @@ impl Tracker {
     /// Seconds until there may be something to report.
     pub fn next_in(&self) -> Option<f64> {
         let c = self.current.as_ref().filter(|c| c.playing && !c.counted)?;
-        Some((needed(c.play.as_ref()?.duration) - c.listened).max(0.05))
+        Some((needed(c.play.as_ref()?) - c.listened).max(0.05))
     }
 }
 
@@ -218,6 +249,11 @@ pub fn running() -> Option<i32> {
     s.trim().parse().ok().filter(|p| *p > 1)
 }
 
+/// Whether it is still the old program after an update replaced the file.
+pub fn outdated(pid: i32) -> bool {
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
+}
+
 pub fn stop() -> bool {
     running().is_some_and(|pid| unsafe { libc::kill(pid, libc::SIGTERM) } == 0)
 }
@@ -286,7 +322,14 @@ fn follow(
     queue: &Mutex<Queue>,
     report: &Mutex<Report>,
 ) -> mpd::Result<()> {
+    let mut settings = None;
     loop {
+        // The player can switch radio on and off while this runs.
+        let changed = fs::metadata(config::file()).and_then(|m| m.modified()).ok();
+        if settings != Some(changed) {
+            settings = Some(changed);
+            tracker.radio = Config::load().0.lastfm.radio;
+        }
         let status = c.status()?;
         let song = c.current()?;
         let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -493,6 +536,60 @@ mod tests {
             assert!(t.observe(0.0, 0, &st, Some(&s)).is_empty());
             assert!(t.observe(150.0, 150, &st, Some(&s)).is_empty());
         }
+    }
+
+    /// Feed (clock, state, title) from one station.
+    fn radio(on: bool, steps: &[(f64, Playing, &str)]) -> (Vec<String>, Vec<String>) {
+        let mut t = Tracker { radio: on, ..Tracker::default() };
+        let (mut now, mut heard) = (vec![], vec![]);
+        for &(at, state, title) in steps {
+            let st = Status { state, song_id: Some(1), elapsed: at, ..Status::default() };
+            let s = Song { file: "http://r/x".into(), title: title.into(), name: "Radio X".into(), id: Some(1), ..Song::default() };
+            for e in t.observe(at, 1000 + at as u64, &st, Some(&s)) {
+                match e {
+                    Event::NowPlaying(p) => now.push(p.title),
+                    Event::Listened(p) => {
+                        assert!(p.radio && p.duration == 0 && p.artist == "A");
+                        heard.push(format!("{}@{}", p.title, p.started));
+                    }
+                }
+            }
+        }
+        (now, heard)
+    }
+
+    #[test]
+    fn radio_tracks_count_when_heard_from_start_to_end() {
+        let (now, heard) = radio(true, &[(0.0, On, ""), (1.0, On, "A - joined late"), (60.0, On, "A - whole"), (240.0, On, "A - left early"), (300.0, Playing::Stop, "")]);
+        assert_eq!(now, ["joined late", "whole", "left early"]);
+        assert_eq!(heard, ["whole@1060"]);
+    }
+
+    #[test]
+    fn four_minutes_of_a_radio_track_counts_once_however_you_joined() {
+        let (_, heard) = radio(true, &[(0.0, On, "A - long"), (241.0, On, "A - long"), (400.0, On, "A - next")]);
+        assert_eq!(heard, ["long@1000"]);
+    }
+
+    #[test]
+    fn radio_jingles_pauses_and_the_setting_are_respected() {
+        let song = [(0.0, On, "A - x"), (10.0, On, "A - short"), (30.0, On, "Radio X - Your station"), (90.0, On, "somafm - Thanks"), (150.0, On, "No artist"), (200.0, On, "A - paused"), (240.0, Pause, "A - paused"), (300.0, On, "A - paused"), (310.0, On, "A - y")];
+        assert_eq!(radio(true, &song).1, Vec::<String>::new());
+        let (now, heard) = radio(false, &[(0.0, On, "A - x"), (10.0, On, "A - y"), (200.0, On, "A - z")]);
+        assert!(now.is_empty() && heard.is_empty());
+    }
+
+    #[test]
+    fn switching_radio_off_applies_to_the_track_playing() {
+        let mut t = Tracker { radio: true, ..Tracker::default() };
+        let hear = |t: &mut Tracker, at: f64, title: &str| {
+            let st = Status { state: On, song_id: Some(1), ..Status::default() };
+            t.observe(at, 0, &st, Some(&Song { file: "http://r/x".into(), title: title.into(), ..Song::default() })).len()
+        };
+        hear(&mut t, 0.0, "A - x");
+        assert_eq!(hear(&mut t, 10.0, "A - y"), 1);
+        t.radio = false;
+        assert_eq!(hear(&mut t, 100.0, "A - z"), 0);
     }
 
     #[test]
