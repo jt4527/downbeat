@@ -5,6 +5,7 @@ use crate::keys::{self, Action, KeyMap};
 use crate::lastfm::{Api, Credentials};
 use crate::list::List;
 use crate::mpd::{self, quote, Addr, Client, Playing, Song, Status};
+use crate::radio::{self, Station};
 use crate::random::{self, KINDS};
 use crate::scrobbler::{self, Report, State};
 use crate::theme::{self, Theme};
@@ -24,6 +25,8 @@ pub enum Msg {
     Changed(Vec<String>),
     /// The theme made from this track's cover, if it has one.
     Art(String, Option<Art>),
+    /// The real address behind a station, or why there isn't one.
+    Tuned { station: Station, stream: Result<String, String> },
     Loved { file: String, on: bool, asked: bool },
     Problem(String),
 }
@@ -35,14 +38,16 @@ pub enum Screen {
     Search,
     Playlists,
     Visualiser,
+    Radio,
 }
 
-pub const SCREENS: [(Screen, &str, u8); 5] = [
+pub const SCREENS: [(Screen, &str, u8); 6] = [
     (Screen::Queue, "Queue", keys::QUEUE),
     (Screen::Library, "Library", keys::LIBRARY),
     (Screen::Search, "Search", keys::SEARCH),
     (Screen::Playlists, "Playlists", keys::PLAYLISTS),
     (Screen::Visualiser, "Visualiser", keys::VISUALISER),
+    (Screen::Radio, "Radio", keys::RADIO),
 ];
 
 impl Screen {
@@ -71,6 +76,16 @@ pub struct Playlists {
     pub column: usize,
     shown: Option<String>,
     loaded: bool,
+}
+
+#[derive(Default)]
+pub struct Radio {
+    pub stations: Vec<Station>,
+    pub list: List,
+    names: radio::Names,
+    time: Option<SystemTime>,
+    /// The station being tuned in to, until it answers.
+    tuning: Option<String>,
 }
 
 #[derive(Default)]
@@ -144,6 +159,7 @@ pub struct App {
     pub library: Library,
     pub playlists: Playlists,
     pub search: Search,
+    pub radio: Radio,
     due: Option<Instant>,
     pub overlay: Option<Overlay>,
     pub flash: Option<Flash>,
@@ -184,6 +200,11 @@ fn words(s: &str) -> Vec<String> {
 fn has_all(hay: &str, words: &[String]) -> bool {
     let hay = hay.to_lowercase();
     words.iter().all(|w| hay.contains(w.as_str()))
+}
+
+/// Tells one playing track from another, on the radio too.
+fn song_key(s: &Song) -> String {
+    format!("{}\n{}", s.file, s.title)
 }
 
 fn number(s: &str) -> u32 {
@@ -241,6 +262,7 @@ impl App {
             library: Library::default(),
             playlists: Playlists::default(),
             search: Search::default(),
+            radio: Radio { names: radio::Names::load(), ..Radio::default() },
             due: None,
             overlay: None,
             flash: None,
@@ -271,6 +293,9 @@ impl App {
             quit: false,
         };
         app.use_theme(&cfg.theme);
+        if radio::modified().is_some() {
+            app.load_stations();
+        }
         if let Some(w) = warnings.first() {
             app.warn(w.clone());
         }
@@ -364,8 +389,12 @@ impl App {
             self.say("Library updated");
         }
         if self.status.song_id != old.song_id || self.song.is_none() || self.status.queue_version != old.queue_version {
-            let song = self.mpd(|c| c.current()).flatten();
-            let changed = song.as_ref().map(|s| &s.file) != self.song.as_ref().map(|s| &s.file);
+            let mut song = self.mpd(|c| c.current()).flatten();
+            if let Some(s) = &mut song {
+                self.name_station(s);
+            }
+            // On the radio the address stays the same from one track to the next.
+            let changed = song.as_ref().map(song_key) != self.song.as_ref().map(song_key);
             self.song = song;
             if changed {
                 self.song_since = Instant::now();
@@ -404,6 +433,9 @@ impl App {
                 self.queue = all;
             }
         }
+        let mut queue = std::mem::take(&mut self.queue);
+        queue.iter_mut().for_each(|s| self.name_station(s));
+        self.queue = queue;
         self.queue_version = self.status.queue_version;
         self.queue_list.set_len(self.queue.len());
         if first {
@@ -442,6 +474,11 @@ impl App {
         }
         let file = song.file.clone();
         self.art_for = Some(file.clone());
+        if song.is_stream() {
+            // Asking for a cover would only open the stream a second time.
+            let _ = self.tx.send(Msg::Art(file, None));
+            return;
+        }
         let (addr, tx) = (self.addr.clone(), self.tx.clone());
         thread::spawn(move || {
             let found = art::fetch(&addr, &file).and_then(|d| art::read(&d));
@@ -453,8 +490,8 @@ impl App {
 
     fn fetch_loved(&mut self) {
         let (Some(creds), Some(s)) = (self.creds.clone(), &self.song) else { return };
-        let (file, title) = (s.file.clone(), s.title.clone());
-        let Some(artist) = s.artists.first().cloned().filter(|_| self.lastfm_on && !title.is_empty()) else { return };
+        let file = song_key(s);
+        let Some((artist, title)) = s.credits().filter(|_| self.lastfm_on) else { return };
         let tx = self.tx.clone();
         thread::spawn(move || {
             if let Ok(on) = Api::new(creds).is_loved(&artist, &title) {
@@ -468,8 +505,8 @@ impl App {
             return self.warn("To love tracks, log in to last.fm first. In a terminal, run: downbeat login");
         };
         let Some(s) = &self.song else { return self.say("Nothing is playing") };
-        let (file, title) = (s.file.clone(), s.title.clone());
-        let Some(artist) = s.artists.first().cloned().filter(|_| !title.is_empty()) else {
+        let file = song_key(s);
+        let Some((artist, title)) = s.credits() else {
             return self.warn("This track has no artist or title, so last.fm can't tell what it is");
         };
         let on = self.loved != Some(true);
@@ -526,6 +563,7 @@ impl App {
             Screen::Library => &mut self.library.lists[self.library.column],
             Screen::Search => &mut self.search.list,
             Screen::Playlists => &mut self.playlists.lists[self.playlists.column],
+            Screen::Radio => &mut self.radio.list,
             Screen::Visualiser => return None,
         })
     }
@@ -538,6 +576,10 @@ impl App {
             (Screen::Library, 0, _) => pick(self.library.artists.len(), &|i| has_all(&self.library.artists[i], &w)),
             (Screen::Library, 1, _) => pick(self.library.albums.len(), &|i| has_all(&self.library.albums[i], &w)),
             (Screen::Library, ..) => pick(self.library.tracks.len(), &|i| self.library.tracks[i].matches(&w)),
+            (Screen::Radio, ..) => pick(self.radio.stations.len(), &|i| {
+                let s = &self.radio.stations[i];
+                has_all(&format!("{} {}", s.name, s.group), &w)
+            }),
             (Screen::Playlists, _, 0) => pick(self.playlists.names.len(), &|i| has_all(&self.playlists.names[i], &w)),
             (Screen::Playlists, ..) => pick(self.playlists.tracks.len(), &|i| self.playlists.tracks[i].matches(&w)),
             _ => return,
@@ -566,7 +608,81 @@ impl App {
         match self.screen {
             Screen::Library if !self.library.loaded => self.load_artists(),
             Screen::Playlists if !self.playlists.loaded => self.load_playlists(),
+            Screen::Radio if radio::modified() != self.radio.time || self.radio.time.is_none() => self.load_stations(),
             _ => {}
+        }
+    }
+
+    fn load_stations(&mut self) {
+        let keep = self.radio.list.selected().map(|i| self.radio.stations[i].clone());
+        let (stations, problem) = radio::load();
+        self.radio.time = radio::modified();
+        let r = &mut self.radio;
+        r.list.set_len(stations.len());
+        if let Some(i) = keep.and_then(|k| stations.iter().position(|s| s.url == k.url && s.name == k.name)) {
+            r.list.select(i);
+        }
+        r.stations = stations;
+        if self.screen == Screen::Radio {
+            self.refilter();
+        }
+        if let Some(p) = problem {
+            self.warn(p);
+        }
+    }
+
+    /// The name a stream has in the station list, which beats what it calls itself.
+    fn station_name(&self, stream: &str) -> Option<&String> {
+        self.radio.names.get(stream).or_else(|| self.radio.stations.iter().find(|s| s.url == stream).map(|s| &s.name))
+    }
+
+    fn name_station(&self, s: &mut Song) {
+        if s.is_stream() {
+            if let Some(n) = self.station_name(&s.file) {
+                s.name = n.clone();
+            }
+        }
+    }
+
+    fn tune(&mut self) {
+        let Some(station) = self.radio.list.selected().map(|i| self.radio.stations[i].clone()) else { return };
+        if self.client.is_none() {
+            return;
+        }
+        self.say(format!("Tuning in to {}…", station.name));
+        self.radio.tuning = Some(station.url.clone());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let stream = radio::resolve(&station.url);
+            let _ = tx.send(Msg::Tuned { station, stream });
+        });
+    }
+
+    fn tuned(&mut self, station: Station, stream: Result<String, String>) {
+        // Another station may have been chosen while this one was being looked up.
+        if self.radio.tuning.as_ref() != Some(&station.url) {
+            return;
+        }
+        self.radio.tuning = None;
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => return self.warn(format!("Couldn't tune in to {}: {e}", station.name)),
+        };
+        // One station at a time: changing channel shouldn't leave a trail in the queue.
+        let old: Vec<String> = self
+            .queue
+            .iter()
+            .filter(|s| s.is_stream() && self.station_name(&s.file).is_some())
+            .filter_map(|s| s.id.map(|id| format!("deleteid {id}")))
+            .collect();
+        self.radio.names.set(&stream, &station.name);
+        let id = self
+            .mpd(|c| c.run(&format!("addid {}", quote(&stream))))
+            .and_then(|p| p.into_iter().find(|(k, _)| k == "Id").map(|(_, v)| v));
+        if let Some(id) = id {
+            let mut cmds = vec![format!("playid {id}")];
+            cmds.extend(old);
+            self.batch(&cmds);
         }
     }
 
@@ -731,6 +847,9 @@ impl App {
     }
 
     fn open(&mut self) {
+        if self.screen == Screen::Radio {
+            return self.tune();
+        }
         self.load_beside();
         let columns = match self.screen {
             Screen::Library => Some((self.library.column, 2)),
@@ -930,8 +1049,9 @@ impl App {
             ToSearch => self.go(Screen::Search),
             ToPlaylists => self.go(Screen::Playlists),
             ToVisualiser => self.go(Screen::Visualiser),
-            NextScreen => self.go(SCREENS[(self.screen as usize + 1) % 5].0),
-            PrevScreen => self.go(SCREENS[(self.screen as usize + 4) % 5].0),
+            ToRadio => self.go(Screen::Radio),
+            NextScreen => self.go(SCREENS[(self.screen as usize + 1) % SCREENS.len()].0),
+            PrevScreen => self.go(SCREENS[(self.screen as usize + SCREENS.len() - 1) % SCREENS.len()].0),
             Left => self.column(-1),
             Right => self.column(1),
             Open => self.open(),
@@ -1496,8 +1616,9 @@ impl App {
                     }
                 }
             }
+            Msg::Tuned { station, stream } => self.tuned(station, stream),
             Msg::Loved { file, on, asked } => {
-                if self.song.as_ref().is_some_and(|s| s.file == file) && (asked || self.loved.is_none()) {
+                if self.song.as_ref().is_some_and(|s| song_key(s) == file) && (asked || self.loved.is_none()) {
                     self.loved = Some(on);
                 }
                 if asked {
@@ -1546,6 +1667,13 @@ impl App {
         }
         if now >= self.theme_check {
             self.theme_check = now + Duration::from_millis(250);
+            if self.radio.time.is_some() {
+                let time = radio::modified();
+                // Some editors take the file away for a moment while saving.
+                if time.is_some() && time != self.radio.time {
+                    self.load_stations();
+                }
+            }
             let m = theme::modified(&self.theme_id);
             if m != self.theme_time {
                 let id = self.theme_id.clone();

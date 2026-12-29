@@ -11,7 +11,8 @@ pub const LIBRARY: u8 = 2;
 pub const SEARCH: u8 = 4;
 pub const PLAYLISTS: u8 = 8;
 pub const VISUALISER: u8 = 16;
-const LISTS: u8 = QUEUE | LIBRARY | SEARCH | PLAYLISTS;
+pub const RADIO: u8 = 32;
+const LISTS: u8 = QUEUE | LIBRARY | SEARCH | PLAYLISTS | RADIO;
 const ALL: u8 = LISTS | VISUALISER;
 
 macro_rules! actions {
@@ -50,6 +51,7 @@ actions! {
     ToSearch      "screen_search"  "Go to search"                        "search"   ALL, ["3"];
     ToPlaylists   "screen_playlists" "Go to playlists"                   "playlists" ALL, ["4"];
     ToVisualiser  "screen_visualiser" "Go to the visualiser"             "visualiser" ALL, ["5"];
+    ToRadio       "screen_radio"   "Go to the radio"                     "radio"    ALL, ["6"];
     NextScreen    "next_screen"    "Next screen"                         "screen"   ALL, ["tab"];
     PrevScreen    "previous_screen" "Previous screen"                    "screen"   ALL, ["shift+tab"];
     Up            "up"             "Move up"                             "up"       LISTS, ["up", "k"];
@@ -103,6 +105,7 @@ pub fn hints(screen: u8) -> &'static [Action] {
         QUEUE => &[Menu, Open, PlayPause, Remove, Filter, Next, Love, Themes, Quit],
         LIBRARY => &[Menu, Open, Add, Replace, Filter, PlayPause, Next, Themes, Quit],
         SEARCH => &[Menu, Open, Add, Replace, Filter, PlayPause, Quit],
+        RADIO => &[Menu, Open, PlayPause, Stop, Filter, Louder, Quieter, Love, Quit],
         PLAYLISTS => &[Menu, Open, Add, Replace, DeletePlaylist, PlayPause, Quit],
         _ => &[Menu, Scene, PlayPause, Next, Love, Themes, ToQueue, Quit],
     }
@@ -278,7 +281,7 @@ mod tests {
 
     #[test]
     fn default_keys_never_clash() {
-        for screen in [QUEUE, LIBRARY, SEARCH, PLAYLISTS, VISUALISER] {
+        for screen in [QUEUE, LIBRARY, SEARCH, PLAYLISTS, VISUALISER, RADIO] {
             let mut seen = HashMap::new();
             for (a, _, _, _, s, keys) in TABLE.iter().filter(|r| r.4 & screen != 0) {
                 assert!(s & screen != 0);
@@ -295,7 +298,7 @@ mod tests {
     #[test]
     fn every_hint_works_on_its_screen_and_has_a_key() {
         let (map, _) = KeyMap::build(&BTreeMap::new());
-        for screen in [QUEUE, LIBRARY, SEARCH, PLAYLISTS, VISUALISER] {
+        for screen in [QUEUE, LIBRARY, SEARCH, PLAYLISTS, VISUALISER, RADIO] {
             for a in hints(screen) {
                 assert!(a.screens() & screen != 0, "{a:?}");
                 assert!(!map.keys(*a).is_empty(), "{a:?}");

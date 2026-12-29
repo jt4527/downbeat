@@ -7,6 +7,7 @@ A terminal player for mpd, in the spirit of ncmpcpp and cmus.
 - **Easy themes.** Press `t` and scroll: each one shows as you pass it.
 - **A visualiser that hits on the beat.** Six scenes. Press `v` for the next one.
 - **Album covers** beside the queue, in any terminal. Press `c` to hide them.
+- **Internet radio.** Every SomaFM channel to start with, plus any station you add.
 - **last.fm built in.** It keeps scrobbling after you close the player, and
   holds on to your plays when you're offline.
 
@@ -43,6 +44,27 @@ raise `delay_ms` in the config.
 
 Covers come from inside the track, or from a picture beside it called something
 like `cover`, `folder` or `front`. They hide themselves when the window is narrow.
+
+## Radio
+
+Press `6`, choose a station and press Enter. The track name shows as it changes.
+A station takes one place in the queue, and your other music stays there.
+
+The list is `~/.config/downbeat/stations.csv`, made the first time you open the
+screen. Add a line with a name, a comma and an address, and it appears at once:
+
+    Jazz,-
+    My Station,https://example.com/stream.mp3
+    Another,https://example.com/listen.pls
+
+A line with `-` for the address starts a group. If you've used pyradio, its list
+works as it is:
+
+    cp ~/.config/pyradio/stations.csv ~/.config/downbeat/
+
+Radio isn't scrobbled, but you can still love a track with `f`.
+
+SomaFM is paid for by its listeners: https://somafm.com/support/
 
 ## Something random
 

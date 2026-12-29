@@ -1,0 +1,59 @@
+# Your radio stations, one to a line: name,address
+# A line with - for the address starts a group: Jazz,-
+# Save this file and the list in the player updates straight away.
+# pyradio's stations.csv works here too.
+
+SomaFM,-
+Groove Salad,https://somafm.com/groovesalad.pls
+Groove Salad Classic,https://somafm.com/gsclassic.pls
+Groove Salad 2,https://somafm.com/groovesalad2.pls
+Drone Zone,https://somafm.com/dronezone.pls
+Drone Zone 2,https://somafm.com/dz2.pls
+Deep Space One,https://somafm.com/deepspaceone.pls
+Space Station Soma,https://somafm.com/spacestation.pls
+Mission Control,https://somafm.com/missioncontrol.pls
+Synphaera Radio,https://somafm.com/synphaera.pls
+The Dark Zone,https://somafm.com/darkzone.pls
+Doomed,https://somafm.com/doomed.pls
+n5MD Radio,https://somafm.com/n5md.pls
+Lush,https://somafm.com/lush.pls
+Beat Blender,https://somafm.com/beatblender.pls
+Fluid,https://somafm.com/fluid.pls
+cliqhop idm,https://somafm.com/cliqhop.pls
+Dub Step Beyond,https://somafm.com/dubstep.pls
+The Trip,https://somafm.com/thetrip.pls
+DEF CON Radio,https://somafm.com/defcon.pls
+Vaporwaves,https://somafm.com/vaporwaves.pls
+PopTron,https://somafm.com/poptron.pls
+Indie Pop Rocks!,https://somafm.com/indiepop.pls
+Underground 80s,https://somafm.com/u80s.pls
+Left Coast 70s,https://somafm.com/seventies.pls
+Digitalis,https://somafm.com/digitalis.pls
+Metal Detector,https://somafm.com/metal.pls
+Covers,https://somafm.com/covers.pls
+Seven Inch Soul,https://somafm.com/7soul.pls
+Heavyweight Reggae,https://somafm.com/reggae.pls
+Secret Agent,https://somafm.com/secretagent.pls
+Illinois Street Lounge,https://somafm.com/illstreet.pls
+The In-Sound,https://somafm.com/insound.pls
+Tiki Time,https://somafm.com/tikitime.pls
+Bossa Beyond,https://somafm.com/bossa.pls
+Sonic Universe,https://somafm.com/sonicuniverse.pls
+Suburbs of Goa,https://somafm.com/suburbsofgoa.pls
+Folk Forward,https://somafm.com/folkfwd.pls
+Boot Liquor,https://somafm.com/bootliquor.pls
+ThistleRadio,https://somafm.com/thistle.pls
+Black Rock FM,https://somafm.com/brfm.pls
+Chillits Radio,https://somafm.com/chillits.pls
+
+SomaFM extras,-
+SomaFM Live,https://somafm.com/live.pls
+SomaFM Specials,https://somafm.com/specials.pls
+SF 10-33,https://somafm.com/sf1033.pls
+SF Police Scanner,https://somafm.com/scanner.pls
+SF in SF,https://somafm.com/sfinsf.pls
+Christmas Lounge,https://somafm.com/christmas.pls
+Christmas Rocks!,https://somafm.com/xmasrocks.pls
+Department Store Christmas,https://somafm.com/deptstore.pls
+Jolly Ol' Soul,https://somafm.com/jollysoul.pls
+Xmas in Frisko,https://somafm.com/xmasinfrisko.pls

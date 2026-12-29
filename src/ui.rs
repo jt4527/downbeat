@@ -96,6 +96,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Option<Position> {
             Screen::Search => cursor = search(app, main, buf, &t),
             Screen::Playlists => cursor = playlists(app, main, buf, &t),
             Screen::Visualiser => visualiser(app, main, buf, &t),
+            Screen::Radio => cursor = radio(app, main, buf, &t),
         }
     }
     let y = area.height - foot;
@@ -123,7 +124,7 @@ fn tabs(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) {
     let short = full > area.width as usize;
     for (i, (screen, name, _)) in SCREENS.iter().enumerate() {
         let on = app.screen == *screen;
-        let key = app.keys.keys([Action::ToQueue, Action::ToLibrary, Action::ToSearch, Action::ToPlaylists, Action::ToVisualiser][i]);
+        let key = app.keys.keys([Action::ToQueue, Action::ToLibrary, Action::ToSearch, Action::ToPlaylists, Action::ToVisualiser, Action::ToRadio][i]);
         let key = key.first().map(|k| k.to_string()).unwrap_or_default();
         // On a narrow screen only the current tab keeps its name.
         let text = if short && !on { format!(" {key} ") } else { format!(" {key} {name} ") };
@@ -428,17 +429,17 @@ fn cover(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Rect {
         buf[(pane.x, y)].set_char('│').set_fg(t.border);
     }
     let square = Rect { x: pane.x + 2, y: pane.y + 1, width: w, height: h };
-    if !app.cover.draw(square, buf) {
+    if s.is_stream() || !app.cover.draw(square, buf) {
         buf.set_style(square, Style::new().bg(t.selection));
-        let text = "♪ no cover";
+        let text = if s.is_stream() { "♪  radio" } else { "♪ no cover" };
         put(buf, square.x + w.saturating_sub(10) / 2, square.y + h / 2, w as usize, text, fg(t.dim).bg(t.selection));
     }
     let year: String = s.date.chars().take(4).collect();
-    let mut album = s.album.clone();
+    let mut album = if s.is_stream() { s.name.clone() } else { s.album.clone() };
     if !album.is_empty() && !year.is_empty() {
         album += &format!(" · {year}");
     }
-    let artist = if s.album_artist.is_empty() { s.artist() } else { s.album_artist.clone() };
+    let artist = if s.is_stream() { s.title.clone() } else if s.album_artist.is_empty() { s.artist() } else { s.album_artist.clone() };
     for (i, (text, c)) in [(album, t.text), (artist, t.dim)].iter().enumerate() {
         let y = square.bottom() + 1 + i as u16;
         if y < pane.bottom() {
@@ -448,9 +449,8 @@ fn cover(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Rect {
     Rect { width: area.width - pane.width, ..area }
 }
 
-/// Joining several artists needs new text; one is by far the usual case.
 fn artist_of(s: &Song) -> &str {
-    s.artists.first().map_or(&s.album_artist, |a| a)
+    s.first_artist()
 }
 
 fn split(area: Rect, shares: &[u16]) -> Vec<Rect> {
@@ -541,6 +541,30 @@ fn playlists(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<P
             song_row(&songs[i], artist_of(&songs[i]), current.as_ref() == Some(&songs[i].file), r.width as usize, t)
         });
     }
+    cursor
+}
+
+fn radio(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Position> {
+    let place = format!("Add or change stations in {}", config::tilde(&crate::radio::file()));
+    if app.radio.stations.is_empty() {
+        empty(buf, area, &["There are no stations in your list", &place], t);
+        return None;
+    }
+    let (mut area, cursor) = filter_line(app, area, buf, t, app.radio.list.count());
+    if area.height > 6 {
+        area.height -= 2;
+        put(buf, area.x + 4, area.bottom() + 1, area.width as usize - 4, &place, fg(t.dim));
+    }
+    let on = app.song.as_ref().filter(|s| s.is_stream() && app.status.state != Playing::Stop).map(|s| s.name.clone());
+    let stations = &app.radio.stations;
+    let half = (area.width as usize).saturating_sub(8) / 2;
+    list(&mut app.hits, &mut app.radio.list, area, buf, t, 0, true, |i| {
+        let s = &stations[i];
+        let playing = on.as_ref() == Some(&s.name);
+        let c = if playing { t.playing } else { t.text };
+        let cells = vec![(if playing { "▶" } else { " " }, 1, t.playing), (s.name.as_str(), half, c), (s.group.as_str(), half, t.dim)];
+        Row { cells, right: String::new(), bold: playing }
+    });
     cursor
 }
 
@@ -745,6 +769,8 @@ mod tests {
         a.library.lists[0].set_len(2);
         a.search.results = a.queue.clone();
         a.search.list.set_len(40);
+        a.radio.stations = vec![crate::radio::Station { name: "Radio X".into(), url: "http://x/".into(), group: "Best".into() }];
+        a.radio.list.set_len(1);
         a.playlists.names = vec!["Mix".into()];
         a.playlists.lists[0].set_len(1);
         a

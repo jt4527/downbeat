@@ -332,6 +332,8 @@ fn refusal(line: &str) -> Option<Error> {
 pub struct Song {
     pub file: String,
     pub title: String,
+    /// The station, for an internet stream.
+    pub name: String,
     pub artists: Vec<String>,
     pub album_artist: String,
     pub album: String,
@@ -348,6 +350,9 @@ impl Song {
         if !self.title.is_empty() {
             return &self.title;
         }
+        if !self.name.is_empty() {
+            return &self.name;
+        }
         let name = self.file.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&self.file);
         match name.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() && ext.len() <= 4 && !self.file.contains("://") => stem,
@@ -356,7 +361,31 @@ impl Song {
     }
 
     pub fn artist(&self) -> String {
-        if self.artists.is_empty() { self.album_artist.clone() } else { self.artists.join(", ") }
+        if self.artists.is_empty() { self.first_artist().to_string() } else { self.artists.join(", ") }
+    }
+
+    /// One artist, or for radio the station: what belongs beside the title.
+    pub fn first_artist(&self) -> &str {
+        match self.artists.first() {
+            Some(a) => a,
+            None if self.album_artist.is_empty() && !self.title.is_empty() => &self.name,
+            None => &self.album_artist,
+        }
+    }
+
+    pub fn is_stream(&self) -> bool {
+        self.file.contains("://")
+    }
+
+    /// Artist and title as last.fm knows them. Radio sends both in one line.
+    pub fn credits(&self) -> Option<(String, String)> {
+        let (a, t) = match self.artists.first() {
+            Some(a) => (a.as_str(), self.title.as_str()),
+            None if self.is_stream() => self.title.split_once(" - ")?,
+            None => return None,
+        };
+        let (a, t) = (a.trim(), t.trim());
+        (!a.is_empty() && !t.is_empty()).then(|| (a.to_string(), t.to_string()))
     }
 
     pub fn matches(&self, words: &[String]) -> bool {
@@ -378,8 +407,7 @@ pub fn songs(pairs: &Pairs) -> Vec<Song> {
         let Some(s) = out.last_mut() else { continue };
         match k.as_str() {
             "Title" if s.title.is_empty() => s.title = v.clone(),
-            // A web stream has a name rather than a title.
-            "Name" if s.title.is_empty() => s.title = v.clone(),
+            "Name" if s.name.is_empty() => s.name = v.clone(),
             "Artist" => s.artists.push(v.clone()),
             "AlbumArtist" if s.album_artist.is_empty() => s.album_artist = v.clone(),
             "Album" if s.album.is_empty() => s.album = v.clone(),
@@ -491,6 +519,15 @@ mod tests {
     fn stream_titles_are_left_alone() {
         let s = Song { file: "http://radio.example/live.ogg".into(), ..Default::default() };
         assert_eq!(s.title_or_file(), "live.ogg");
+    }
+
+    #[test]
+    fn radio_shows_the_track_and_the_station() {
+        let mut s = songs(&pairs("file: http://r/x\nTitle: Some Band - A Song - Live\nName: Radio X")).remove(0);
+        assert_eq!((s.title_or_file(), s.artist().as_str()), ("Some Band - A Song - Live", "Radio X"));
+        assert_eq!(s.credits(), Some(("Some Band".into(), "A Song - Live".into())));
+        s.title.clear();
+        assert_eq!((s.title_or_file(), s.artist().as_str(), s.credits()), ("Radio X", "", None));
     }
 
     #[test]
