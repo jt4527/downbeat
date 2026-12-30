@@ -19,10 +19,14 @@ pub fn fetch(addr: &Addr, uri: &str) -> Option<Vec<u8>> {
     let _ = c.run("binarylimit 262144");
     ["readpicture", "albumart"].iter().find_map(|cmd| c.binary(cmd, uri).ok().filter(|d| !d.is_empty())).or_else(|| {
         // mpd only looks for files called "cover". Others are common, so look ourselves if we can.
-        let told = c.run("config").ok().and_then(|p| p.into_iter().find(|(k, _)| k == "music_directory"));
-        let music = told.map(|(_, v)| v.into()).or_else(crate::config::music_dir).filter(|_| addr.is_local())?;
-        beside(&music.join(uri))
+        beside(&music_root(&mut c, addr)?.join(uri))
     })
+}
+
+/// Where the music is, if it's on this computer.
+pub fn music_root(c: &mut Client, addr: &Addr) -> Option<std::path::PathBuf> {
+    let told = c.run("config").ok().and_then(|p| p.into_iter().find(|(k, _)| k == "music_directory"));
+    told.map(|(_, v)| v.into()).or_else(crate::config::music_dir).filter(|_| addr.is_local())
 }
 
 /// A picture in the same folder as the track that looks like its cover.

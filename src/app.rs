@@ -1,6 +1,7 @@
 //! What the player knows, and what each action does.
 
 use crate::config::{self, Config};
+use crate::gain::{self, Scan, Scope};
 use crate::keys::{self, Action, KeyMap};
 use crate::lastfm::{Api, Credentials};
 use crate::list::List;
@@ -16,6 +17,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::layout::Rect;
 use std::collections::HashSet;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,6 +30,7 @@ pub enum Msg {
     /// The real address behind a station, or why there isn't one.
     Tuned { station: Station, stream: Result<String, String> },
     Loved { file: String, on: bool, asked: bool },
+    Gain(gain::Progress),
     Problem(String),
 }
 
@@ -65,6 +68,7 @@ pub struct Library {
     pub column: usize,
     /// Which artist and album the other columns are showing.
     shown: (Option<String>, Option<String>),
+    last_artist: Option<String>,
     loaded: bool,
 }
 
@@ -111,6 +115,10 @@ pub enum Sure {
     Clear,
     DeletePlaylist(String),
     Overwrite(String),
+    /// Everything, or only what has no levels yet.
+    Measure(Scope),
+    StopMeasuring,
+    Quit,
 }
 
 pub enum Overlay {
@@ -185,6 +193,11 @@ pub struct App {
     pub loved: Option<bool>,
     /// mpd's ReplayGain mode: off, auto, album or track. Empty until known.
     pub replay_gain: String,
+    scan: Option<Scan>,
+    pub gain: Option<gain::Progress>,
+    /// The files mpd has open, for the scanner to steer clear of.
+    open_files: Arc<Mutex<Vec<String>>>,
+    asked_update: bool,
     /// The kind of random thing added last, and how many of each.
     random: (usize, [usize; 3]),
     pub hits: Vec<(Rect, Hit)>,
@@ -288,6 +301,10 @@ impl App {
             warned_mpdscribble: false,
             loved: None,
             replay_gain: String::new(),
+            scan: None,
+            gain: None,
+            open_files: Arc::default(),
+            asked_update: false,
             random: (random::SONGS, [10, 1, 1]),
             hits: vec![],
             clicked: None,
@@ -387,7 +404,8 @@ impl App {
         if let Some(e) = self.status.error.clone().filter(|e| old.error.as_ref() != Some(e)) {
             self.warn(format!("mpd: {e}"));
         }
-        if old.updating && !self.status.updating {
+        // Changing tags makes mpd look at the files again; that needs no announcement.
+        if old.updating && !self.status.updating && std::mem::take(&mut self.asked_update) {
             self.say("Library updated");
         }
         if self.status.song_id != old.song_id || self.song.is_none() || self.status.queue_version != old.queue_version {
@@ -404,6 +422,60 @@ impl App {
                 self.fetch_loved();
                 self.fetch_art();
             }
+        }
+        self.note_open_files();
+    }
+
+    fn note_open_files(&self) {
+        let mut open = Vec::new();
+        if self.status.state != Playing::Stop {
+            // mpd opens the next track early, so that there's no gap.
+            let next = self.status.next_pos.and_then(|i| self.queue.get(i));
+            open.extend(self.song.iter().chain(next).map(|s| s.file.clone()));
+        }
+        *self.open_files.lock().unwrap() = open;
+    }
+
+    /// Ask first: this writes to the files.
+    fn ask_measure(&mut self, scope: Scope) {
+        if self.scan.is_some() {
+            self.overlay = Some(Overlay::Confirm {
+                question: "Stop measuring? The album in progress will finish.".into(),
+                sure: Sure::StopMeasuring,
+            });
+            return;
+        }
+        if !self.addr.is_local() {
+            return self.warn("I can only measure ReplayGain when mpd and the music are on this computer");
+        }
+        if !gain::installed() {
+            return self.warn("Measuring needs a program called rsgain. It's in the AUR: paru -S rsgain");
+        }
+        let short = |s: &str, what| crate::ui::cut(&or_unknown(s, what), 32);
+        let what = match &scope {
+            Scope::Track { title, .. } => format!("{} (this track only)", short(title, "title")),
+            Scope::Album { album, .. } => short(album, "album"),
+            Scope::Artist(a) => format!("everything by {}", short(a, "artist")),
+            Scope::Library => "your whole library".into(),
+        };
+        let question = format!("Measure {what} and save the levels in the files' tags?");
+        self.overlay = Some(Overlay::Confirm { question, sure: Sure::Measure(scope) });
+    }
+
+    fn measure(&mut self, scope: Scope, redo: bool) {
+        self.gain = Some(gain::Progress::default());
+        self.scan = Some(Scan::start(self.addr.clone(), scope, redo, self.open_files.clone(), self.tx.clone()));
+        self.say("Measuring. You can carry on listening");
+    }
+
+    fn quit(&mut self) {
+        if self.scan.is_some() {
+            self.overlay = Some(Overlay::Confirm {
+                question: "Quit? Measuring will stop after the album in progress.".into(),
+                sure: Sure::Quit,
+            });
+        } else {
+            self.quit = true;
         }
     }
 
@@ -768,8 +840,14 @@ impl App {
                         }
                     }
                     dated.sort_by_cached_key(|(d, a)| (number(d), a.to_lowercase()));
+                    // After a reload it may be the same artist: then keep the place.
+                    let old = self.album().cloned().filter(|_| self.library.last_artist == artist);
                     self.library.albums = dated.into_iter().map(|d| d.1).collect();
                     self.library.lists[1].restart(self.library.albums.len());
+                    if let Some(i) = old.and_then(|o| self.library.albums.iter().position(|a| *a == o)) {
+                        self.library.lists[1].select(i);
+                    }
+                    self.library.last_artist = artist.clone();
                     self.library.shown = (artist.clone(), None);
                 }
                 let album = self.album().cloned();
@@ -782,7 +860,11 @@ impl App {
                     };
                     let Some(mut tracks) = tracks else { return };
                     tracks.sort_by_key(|s| (number(&s.disc), number(&s.track)));
+                    let old = self.library.lists[2].selected().and_then(|i| self.library.tracks.get(i)).map(|t| t.file.clone());
                     self.library.lists[2].restart(tracks.len());
+                    if let Some(i) = old.and_then(|o| tracks.iter().position(|t| t.file == o)) {
+                        self.library.lists[2].select(i);
+                    }
                     self.library.tracks = tracks;
                     self.library.shown.1 = album;
                 }
@@ -979,7 +1061,7 @@ impl App {
                 self.overlay = Some(Overlay::Menu { text: String::new(), list: List::default() });
                 self.menu_changed();
             }
-            Quit => self.quit = true,
+            Quit => self.quit(),
             PlayPause => {
                 match self.status.state {
                     Playing::Play => self.command("pause 1"),
@@ -1036,6 +1118,18 @@ impl App {
                 self.say(if on { "Radio tracks will be scrobbled" } else { "Radio tracks won't be scrobbled" });
                 self.remember(Some("lastfm"), "radio", on.into());
             }
+            Measure => {
+                self.load_beside();
+                let scope = match self.library.column {
+                    0 => self.artist().map(|a| Scope::Artist(a.clone())),
+                    1 => self.artist().zip(self.album()).map(|(a, b)| Scope::Album { artist: a.clone(), album: b.clone() }),
+                    _ => self.track().map(|t| Scope::Track { file: t.file.clone(), title: t.title_or_file().into() }),
+                };
+                if let Some(s) = scope {
+                    self.ask_measure(s);
+                }
+            }
+            MeasureAll => self.ask_measure(Scope::Library),
             Love => self.love(),
             Themes => {
                 let entries = theme::list();
@@ -1130,6 +1224,7 @@ impl App {
             }
             Update => {
                 if self.command("update") {
+                    self.asked_update = true;
                     self.say("Looking for new music…");
                 }
             }
@@ -1195,6 +1290,13 @@ impl App {
 
     fn sure(&mut self, s: Sure) {
         match s {
+            Sure::Measure(scope) => self.measure(scope, false),
+            Sure::StopMeasuring => {
+                if let Some(s) = &self.scan {
+                    s.stop();
+                }
+            }
+            Sure::Quit => self.quit = true,
             Sure::Clear => {
                 self.command("clear");
             }
@@ -1344,6 +1446,11 @@ impl App {
             Some(Overlay::Prompt { text, .. }) => {
                 edit(text, &k);
             }
+            Some(Overlay::Confirm { sure: Sure::Measure(scope), .. }) if k.code == KeyCode::Char('r') => {
+                let scope = scope.clone();
+                self.overlay = None;
+                self.measure(scope, true);
+            }
             Some(Overlay::Confirm { .. }) => match k.code {
                 KeyCode::Char('y') => self.choose(),
                 KeyCode::Char('n' | 'q') => self.cancel(),
@@ -1416,7 +1523,7 @@ impl App {
     fn typing_key(&mut self, k: KeyEvent) {
         let searching = self.screen == Screen::Search;
         match k.code {
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.quit(),
             KeyCode::Esc if searching => self.search.typing = false,
             KeyCode::Esc => self.end_filter(),
             KeyCode::Enter if searching => {
@@ -1641,6 +1748,21 @@ impl App {
                     self.say(if on { "Loved on last.fm" } else { "No longer loved on last.fm" });
                 }
             }
+            Msg::Gain(p) if p.finished => {
+                self.scan = None;
+                self.gain = None;
+                let mut text = p.summary();
+                if p.failed.is_empty() && self.replay_gain == "off" {
+                    text += ". ReplayGain is off: press Space and type gain to turn it on";
+                }
+                if p.failed.is_empty() {
+                    self.say(text);
+                    self.flash.iter_mut().for_each(|f| f.until += Duration::from_secs(5));
+                } else {
+                    self.warn(text);
+                }
+            }
+            Msg::Gain(p) => self.gain = Some(p),
             Msg::Problem(p) => self.warn(p),
         }
     }

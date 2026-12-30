@@ -80,6 +80,16 @@ type "gain" to see the mode, and Enter to step through off, auto, album and trac
 mpd goes back to the setting in `mpd.conf` when it restarts, so put your usual one
 there: `replaygain "auto"`
 
+### Measuring it
+
+If your files have no ReplayGain tags, downbeat can add them. It uses rsgain, which
+is in the AUR (`paru -S rsgain`). In the library, press `m` on an artist, album or
+track. For everything at once, press Space and type "measure". Anything that already
+has levels is skipped unless you ask for it to be redone.
+
+Only tags are written: the sound itself isn't touched. The album you're playing is
+left until you move on from it.
+
 ## last.fm
 
     downbeat login

@@ -1,6 +1,6 @@
 //! Drawing. Also notes where things are, so the mouse can find them.
 
-use crate::app::{App, Hit, Overlay, Screen, SCREENS};
+use crate::app::{App, Sure, Hit, Overlay, Screen, SCREENS};
 use crate::config;
 use crate::keys::{self, Action};
 use crate::list::List;
@@ -117,6 +117,9 @@ fn tabs(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) {
         .filter(|f| f.0)
         .map(|f| f.1.to_string())
         .collect();
+    if let Some(g) = &app.gain {
+        flags.insert(0, g.label());
+    }
     if let Some(v) = s.volume {
         flags.push(format!("{v}%"));
     }
@@ -215,6 +218,9 @@ fn hints(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) {
             Overlay::Menu { .. } => &[("Type", "to search"), ("↑↓", "choose"), ("Enter", "do it"), ("Esc", "close")],
             Overlay::Themes { .. } => &[("↑↓", "try"), ("Enter", "keep"), ("e", "make your own copy"), ("Esc", "go back")],
             Overlay::Prompt { .. } => &[("Enter", "save"), ("Esc", "cancel")],
+            Overlay::Confirm { sure: Sure::Measure(_), .. } => {
+                &[("y", "yes"), ("r", "yes, and redo any that have levels"), ("n", "no")]
+            }
             Overlay::Confirm { .. } => &[("y", "yes"), ("n", "no")],
             Overlay::Random { .. } => &[("↑↓", "choose"), ("0-9", "how many"), ("Enter", "add to the queue"), ("Esc", "cancel")],
         }
