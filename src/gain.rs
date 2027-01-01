@@ -3,6 +3,7 @@
 
 use crate::app::Msg;
 use crate::art::music_root;
+use crate::cue;
 use crate::mpd::{self, quote, Addr, Client};
 use std::collections::VecDeque;
 use std::io;
@@ -177,7 +178,7 @@ fn work(
             thread::sleep(Duration::from_millis(400));
             continue;
         };
-        let skip = !redo && Client::connect(addr).is_ok_and(|mut c| has_levels(&mut c, &job));
+        let skip = !redo && Client::connect(addr).is_ok_and(|mut c| has_levels(&mut c, &job, root));
         let result = if skip { Ok(()) } else { measure(&job, root) };
         let mut p = progress.lock().unwrap();
         p.done += 1;
@@ -191,16 +192,17 @@ fn work(
 }
 
 /// Whether every file already has the levels this job would write.
-fn has_levels(c: &mut Client, job: &Job) -> bool {
+fn has_levels(c: &mut Client, job: &Job, root: &Path) -> bool {
     let wanted = if job.album { ["replaygain_album_gain", "r128_album_gain"] } else { ["replaygain_track_gain", "r128_track_gain"] };
-    job.files.iter().all(|f| {
+    cue::real_files(root, &job.files).iter().all(|f| {
         c.run(&format!("readcomments {}", quote(f)))
             .is_ok_and(|p| p.iter().any(|(k, _)| wanted.contains(&k.to_lowercase().as_str())))
     })
 }
 
 fn measure(job: &Job, root: &Path) -> Result<(), String> {
-    let paths: Vec<PathBuf> = job.files.iter().map(|f| root.join(f)).collect();
+    // Tracks from a cue sheet share one long file, and mpd takes their levels from that.
+    let paths: Vec<PathBuf> = cue::real_files(root, &job.files).iter().map(|f| root.join(f)).collect();
     if let Some(p) = paths.iter().find(|p| !p.is_file()) {
         return Err(format!("{} isn't a file I can find", p.file_name().unwrap_or_default().to_string_lossy()));
     }
@@ -208,7 +210,7 @@ fn measure(job: &Job, root: &Path) -> Result<(), String> {
     // Write tags; turn quiet music up only as far as it won't clip; Opus in the
     // form its standard gives, which is the one mpd expects.
     c.args(["custom", "-q", "-s", "i", "-c", "p", "-o", "s"]);
-    if job.album {
+    if job.album || job.files.iter().any(|f| cue::split(f).is_some()) {
         c.arg("-a");
     }
     c.args(&paths).stdin(Stdio::null());

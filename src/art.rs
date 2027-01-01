@@ -31,7 +31,9 @@ pub fn music_root(c: &mut Client, addr: &Addr) -> Option<std::path::PathBuf> {
 
 /// A picture in the same folder as the track that looks like its cover.
 fn beside(track: &Path) -> Option<Vec<u8>> {
-    let mut found: Vec<(usize, std::path::PathBuf)> = std::fs::read_dir(track.parent()?)
+    // A track from a cue sheet is "inside" the sheet, so look beside that.
+    let folder = track.ancestors().skip(1).take(2).find(|p| p.is_dir())?;
+    let mut found: Vec<(usize, std::path::PathBuf)> = std::fs::read_dir(folder)
         .ok()?
         .flatten()
         .filter_map(|e| {

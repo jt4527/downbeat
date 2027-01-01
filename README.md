@@ -84,6 +84,9 @@ It fills in much the same things as Picard, including the MusicBrainz IDs. What
 MusicBrainz doesn't have is left alone, along with genres, comments, covers and
 ReplayGain. Files aren't renamed or moved.
 
+Albums kept as one long file with a cue sheet work too: the details go in the sheet,
+and the audio file isn't touched. mpd reads the MusicBrainz IDs from there as well.
+
 Each file is changed in a copy, checked, and then swapped in. To put the old tags back,
 press Space and type "undo".
 

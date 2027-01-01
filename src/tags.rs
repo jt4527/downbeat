@@ -2,6 +2,7 @@
 //! Every change is made to a copy, checked, and only then put in the file's place.
 
 use crate::config;
+use crate::cue;
 use crate::mb::{Clues, Release, Track};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
@@ -65,6 +66,8 @@ pub struct Song {
     pub seconds: f64,
     /// An MP3 with the older kind of tag, which has no room for some things.
     old_id3: bool,
+    /// Which track of a cue sheet this is. `path` is then the sheet.
+    sheet_track: Option<usize>,
 }
 
 impl Song {
@@ -77,7 +80,11 @@ impl Song {
     }
 
     pub fn file_name(&self) -> String {
-        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        match self.sheet_track {
+            Some(n) => format!("{n:02} in {name}"),
+            None => name.into_owned(),
+        }
     }
 
     pub fn clues(&self) -> Clues {
@@ -97,6 +104,8 @@ impl Song {
         wanted(r, t)
             .into_iter()
             .filter(|(_, v)| !v.is_empty())
+            .filter(|(name, _)| self.sheet_track.is_none() || cue::holds(name))
+            .map(|(name, v)| (name, if self.sheet_track.is_some() { v.iter().map(|v| cue::clean(v)).collect() } else { v }))
             .map(|(name, new)| Change { name, old: self.get(name).to_vec(), new })
             .filter(|c| !same(&c.old, &c.new))
             .filter(|c| {
@@ -174,11 +183,30 @@ fn main_tag(f: &TaggedFile) -> Option<&Tag> {
     f.primary_tag().or_else(|| f.first_tag())
 }
 
+/// Read a track by mpd's name for it, which may be a part of a longer file.
+pub fn read_track(root: &Path, uri: &str, seconds: f64) -> Result<Song, String> {
+    let Some((sheet, n)) = cue::split(uri) else {
+        let path = root.join(uri);
+        if path.parent().is_some_and(Path::is_file) {
+            return Err("is part of one long file. I can tag those only when they have a .cue sheet".into());
+        }
+        return read(&path);
+    };
+    let path = root.join(sheet);
+    let values = cue::values(&sheet_text(&path)?, n, FIELDS.iter().map(|f| f.0)).ok_or("has fewer tracks than mpd thinks. Press u to have mpd look again")?;
+    Ok(Song { path, values, seconds, old_id3: false, sheet_track: Some(n) })
+}
+
+fn sheet_text(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("couldn't be read: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| "is in an old text encoding. Save it as UTF-8 in an editor, then try again".into())
+}
+
 pub fn read(path: &Path) -> Result<Song, String> {
     let f = open(path, None)?;
     let values = main_tag(&f).map_or(vec![], |t| FIELDS.iter().map(|(n, k)| (*n, strings(t, *k))).collect());
     let old_id3 = id3_version(path) == Some(3);
-    Ok(Song { path: path.to_path_buf(), values, seconds: f.properties().duration().as_secs_f64(), old_id3 })
+    Ok(Song { path: path.to_path_buf(), values, seconds: f.properties().duration().as_secs_f64(), old_id3, sheet_track: None })
 }
 
 fn set(tag: &mut Tag, k: ItemKey, values: &[String]) {
@@ -313,6 +341,21 @@ fn id3_version(path: &Path) -> Option<u8> {
 struct Before {
     path: PathBuf,
     values: Vec<(String, Vec<String>)>,
+    /// For a cue sheet: all of it, before and after.
+    #[serde(default)]
+    sheet: Option<(String, String)>,
+}
+
+/// Swap in a new cue sheet, whole or not at all.
+fn write_sheet(path: &Path, text: &str) -> Result<(), String> {
+    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let permissions = fs::metadata(&path).map_err(|e| e.to_string())?.permissions();
+    if permissions.readonly() {
+        return Err("is read-only".into());
+    }
+    config::write_atomic(&path, text.as_bytes(), false).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(&path, permissions);
+    Ok(())
 }
 
 fn undo_dir() -> PathBuf {
@@ -329,13 +372,51 @@ impl Journal {
         File::create(undo_dir().join(format!("{now:015}.jsonl"))).map(Journal)
     }
 
+    fn note(&mut self, before: &Before) -> Result<(), String> {
+        let line = serde_json::to_string(before).map_err(|e| e.to_string())?;
+        writeln!(self.0, "{line}")
+            .and_then(|_| self.0.sync_data())
+            .map_err(|e| format!("couldn't be made undoable ({e}), so I left it"))
+    }
+
+    /// Save everything, telling `progress` how many are done. Returns what was written and what went wrong.
+    pub fn save_all(&mut self, plan: &[(Song, Vec<Change>)], progress: impl Fn(usize)) -> (Vec<PathBuf>, Vec<String>) {
+        let (mut done, mut failed): (Vec<PathBuf>, Vec<String>) = (vec![], vec![]);
+        for (i, (song, changes)) in plan.iter().enumerate() {
+            progress(i + 1);
+            let result = if song.sheet_track.is_none() {
+                self.save(song, changes)
+            } else if plan[..i].iter().any(|(s, _)| s.path == song.path) {
+                // Its sheet was written along with an earlier track's.
+                continue;
+            } else {
+                self.save_sheet(&song.path, plan)
+            };
+            match result {
+                Ok(()) => done.push(song.path.clone()),
+                Err(e) => failed.push(format!("{} {e}", song.path.file_name().unwrap_or_default().to_string_lossy())),
+            }
+        }
+        (done, failed)
+    }
+
+    /// All of a sheet's tracks at once.
+    fn save_sheet(&mut self, path: &Path, plan: &[(Song, Vec<Change>)]) -> Result<(), String> {
+        let here = plan.iter().filter(|(s, _)| s.path == path);
+        let changes: Vec<(usize, &[Change])> = here.filter_map(|(s, c)| Some((s.sheet_track?, &c[..]))).collect();
+        let before = sheet_text(path)?;
+        let after = cue::edit(&before, &changes)?;
+        self.note(&Before { path: path.to_path_buf(), values: vec![], sheet: Some((before, after.clone())) })?;
+        write_sheet(path, &after)
+    }
+
     pub fn save(&mut self, song: &Song, changes: &[Change]) -> Result<(), String> {
         let before = Before {
             path: song.path.clone(),
             values: changes.iter().map(|c| (c.name.to_string(), c.old.clone())).collect(),
+            sheet: None,
         };
-        let line = serde_json::to_string(&before).map_err(|e| e.to_string())?;
-        writeln!(self.0, "{line}").and_then(|_| self.0.sync_data()).map_err(|e| format!("couldn't be made undoable ({e}), so I left it"))?;
+        self.note(&before)?;
         let values: Vec<_> = changes.iter().filter_map(|c| key(c.name).map(|k| (k, c.new.clone()))).collect();
         write(&song.path, &values)
     }
@@ -354,7 +435,16 @@ pub fn undo(journal: &Path) -> (Vec<PathBuf>, Vec<String>) {
     for line in fs::read_to_string(journal).unwrap_or_default().lines() {
         let Ok(b) = serde_json::from_str::<Before>(line) else { continue };
         let values: Vec<_> = b.values.into_iter().filter_map(|(n, v)| key(&n).map(|k| (k, v))).collect();
-        match write(&b.path, &values) {
+        let result = match b.sheet {
+            None => write(&b.path, &values),
+            Some((before, after)) => sheet_text(&b.path).and_then(|now| match now {
+                // It may never have been written, if something went wrong.
+                _ if now == before => Ok(()),
+                _ if now == after => write_sheet(&b.path, &before),
+                _ => Err("has been edited since, so I left it".into()),
+            }),
+        };
+        match result {
             Ok(()) => done.push(b.path),
             Err(e) => failed.push(format!("{} {e}", b.path.file_name().unwrap_or_default().to_string_lossy())),
         }

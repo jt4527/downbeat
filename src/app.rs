@@ -1,6 +1,7 @@
 //! What the player knows, and what each action does.
 
 use crate::config::{self, Config};
+use crate::cue;
 use crate::gain::{self, Scan, Scope};
 use crate::keys::{self, Action, KeyMap};
 use crate::lastfm::{Api, Credentials};
@@ -457,7 +458,7 @@ impl App {
             return self.say("These tracks have no album. Choose one of them, and I'll tag that");
         }
         let artist = if album.is_empty() { format!("{} {}", songs[0].artist(), songs[0].title_or_file()).trim().to_string() } else { artist };
-        let files: Vec<String> = songs.iter().map(|s| s.file.clone()).collect();
+        let files: Vec<(String, f64)> = songs.iter().map(|s| (s.file.clone(), s.duration.unwrap_or(0.0))).collect();
         let Some(root) = self.find_root() else {
             return self.warn("I can only tag files when mpd and the music are on this computer");
         };
@@ -467,10 +468,14 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let (mut songs, mut problems) = (vec![], vec![]);
-            for f in files {
-                match tags::read(&root.join(&f)) {
+            for (f, seconds) in files {
+                match tags::read_track(&root, &f, seconds) {
                     Ok(s) => songs.push(s),
-                    Err(e) => problems.push(format!("{} {e}", f.rsplit('/').next().unwrap_or(&f))),
+                    Err(e) => {
+                        // Name the cue sheet rather than mpd's made-up name for the track.
+                        let real = cue::split(&f).map_or(f.as_str(), |s| s.0);
+                        problems.push(format!("{} {e}", real.rsplit('/').next().unwrap_or(real)));
+                    }
                 }
             }
             let _ = tx.send(Msg::Tagger(token, Answer::Read(songs, problems)));
@@ -500,19 +505,12 @@ impl App {
             Do::Save(plan) => {
                 self.library.want = Some(g.result());
                 thread::spawn(move || {
-                    let (mut done, mut failed) = (vec![], vec![]);
-                    match tags::Journal::start() {
-                        Err(e) => failed.push(format!("there's nowhere to keep the old tags ({e})")),
-                        Ok(mut journal) => {
-                            for (i, (song, changes)) in plan.iter().enumerate() {
-                                let _ = tx.send(Msg::Tagger(token, Answer::Saving(i + 1)));
-                                match journal.save(song, changes) {
-                                    Ok(()) => done.push(song.path.clone()),
-                                    Err(e) => failed.push(format!("{} {e}", song.file_name())),
-                                }
-                            }
-                        }
-                    }
+                    let (done, failed) = match tags::Journal::start() {
+                        Err(e) => (vec![], vec![format!("there's nowhere to keep the old tags ({e})")]),
+                        Ok(mut journal) => journal.save_all(&plan, |n| {
+                            let _ = tx.send(Msg::Tagger(token, Answer::Saving(n)));
+                        }),
+                    };
                     let _ = tx.send(Msg::Tagger(token, Answer::Saved { done, failed }));
                 });
             }

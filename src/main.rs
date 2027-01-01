@@ -2,6 +2,7 @@ mod app;
 mod art;
 mod config;
 mod cover;
+mod cue;
 mod gain;
 mod keys;
 mod lastfm;
