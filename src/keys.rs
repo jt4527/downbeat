@@ -44,6 +44,8 @@ actions! {
     ReplayGain    "replaygain"     "ReplayGain: level out the volume"    "replaygain" ALL, [];
     Measure       "measure_gain"   "Measure ReplayGain for this artist, album or track" "measure" LIBRARY, ["m"];
     MeasureAll    "measure_all_gain" "Measure ReplayGain for the whole library" "measure all" ALL, [];
+    Tag           "tag"            "Tag this album from MusicBrainz"     "tag"      LIBRARY, ["T"];
+    UndoTags      "undo_tags"      "Undo the last tagging"               "undo tags" ALL, [];
     Love          "love"           "Love this track on last.fm (or undo)" "love"    ALL, ["f"];
     ScrobbleRadio "scrobble_radio" "Scrobble radio tracks: on or off"    "scrobble radio" ALL, [];
     Themes        "themes"         "Choose a theme"                      "themes"   ALL, ["t"];
@@ -106,7 +108,7 @@ pub fn hints(screen: u8) -> &'static [Action] {
     use Action::*;
     match screen {
         QUEUE => &[Menu, Open, PlayPause, Remove, Filter, Next, Love, Themes, Quit],
-        LIBRARY => &[Menu, Open, Add, Replace, Filter, PlayPause, Measure, Themes, Quit],
+        LIBRARY => &[Menu, Open, Add, Replace, Filter, PlayPause, Tag, Measure, Themes, Quit],
         SEARCH => &[Menu, Open, Add, Replace, Filter, PlayPause, Quit],
         RADIO => &[Menu, Open, PlayPause, Stop, Filter, Louder, Quieter, Love, Quit],
         PLAYLISTS => &[Menu, Open, Add, Replace, DeletePlaylist, PlayPause, Quit],

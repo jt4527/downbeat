@@ -5,10 +5,13 @@ use crate::gain::{self, Scan, Scope};
 use crate::keys::{self, Action, KeyMap};
 use crate::lastfm::{Api, Credentials};
 use crate::list::List;
+use crate::mb;
 use crate::mpd::{self, quote, Addr, Client, Playing, Song, Status};
 use crate::radio::{self, Station};
 use crate::random::{self, KINDS};
 use crate::scrobbler::{self, Report, State};
+use crate::tagger::{Answer, Do, Tagger};
+use crate::tags;
 use crate::theme::{self, Theme};
 use crate::viz::{audio::Format, scenes::SCENES, Visualiser};
 use crate::art::{self, Art};
@@ -16,6 +19,7 @@ use crate::cover::Cover;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,6 +35,9 @@ pub enum Msg {
     Tuned { station: Station, stream: Result<String, String> },
     Loved { file: String, on: bool, asked: bool },
     Gain(gain::Progress),
+    Tagger(u64, Answer),
+    /// Files whose tags were put back, and what went wrong.
+    Undone(Vec<PathBuf>, Vec<String>),
     Problem(String),
 }
 
@@ -69,6 +76,8 @@ pub struct Library {
     /// Which artist and album the other columns are showing.
     shown: (Option<String>, Option<String>),
     last_artist: Option<String>,
+    /// Newly tagged, to be shown once mpd has caught up.
+    want: Option<(String, String)>,
     loaded: bool,
 }
 
@@ -118,6 +127,7 @@ pub enum Sure {
     /// Everything, or only what has no levels yet.
     Measure(Scope),
     StopMeasuring,
+    UndoTags(PathBuf),
     Quit,
 }
 
@@ -128,6 +138,7 @@ pub enum Overlay {
     Confirm { question: String, sure: Sure },
     /// `fresh` until a digit is typed: the first one replaces the suggestion.
     Random { list: List, count: String, fresh: bool },
+    Tagger(Box<Tagger>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,6 +209,9 @@ pub struct App {
     /// The files mpd has open, for the scanner to steer clear of.
     open_files: Arc<Mutex<Vec<String>>>,
     asked_update: bool,
+    /// Where the music is, while tagging.
+    root: PathBuf,
+    taggers: u64,
     /// The kind of random thing added last, and how many of each.
     random: (usize, [usize; 3]),
     pub hits: Vec<(Rect, Hit)>,
@@ -226,7 +240,7 @@ fn number(s: &str) -> u32 {
 }
 
 /// Editing shared by every text box. Returns true if the text changed.
-fn edit(text: &mut String, k: &KeyEvent) -> bool {
+pub fn edit(text: &mut String, k: &KeyEvent) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     match k.code {
         KeyCode::Char('u') if ctrl => text.clear(),
@@ -305,6 +319,8 @@ impl App {
             gain: None,
             open_files: Arc::default(),
             asked_update: false,
+            root: PathBuf::new(),
+            taggers: 0,
             random: (random::SONGS, [10, 1, 1]),
             hits: vec![],
             clicked: None,
@@ -424,6 +440,110 @@ impl App {
             }
         }
         self.note_open_files();
+    }
+
+    fn start_tagger(&mut self) {
+        if self.library.column == 0 {
+            return self.say("Choose an album first: press Enter to see this artist's albums");
+        }
+        if self.scan.is_some() {
+            return self.say("ReplayGain is being measured. Tag once that's finished, so they don't touch the same file");
+        }
+        self.load_beside();
+        let (Some(artist), Some(album)) = (self.artist().cloned(), self.album().cloned()) else { return };
+        // Loose tracks aren't one record, so take just the one chosen.
+        let songs: Vec<&Song> = if album.is_empty() { self.track().into_iter().collect() } else { self.library.tracks.iter().collect() };
+        if songs.is_empty() {
+            return self.say("These tracks have no album. Choose one of them, and I'll tag that");
+        }
+        let artist = if album.is_empty() { format!("{} {}", songs[0].artist(), songs[0].title_or_file()).trim().to_string() } else { artist };
+        let files: Vec<String> = songs.iter().map(|s| s.file.clone()).collect();
+        let Some(root) = self.find_root() else {
+            return self.warn("I can only tag files when mpd and the music are on this computer");
+        };
+        self.taggers += 1;
+        let token = self.taggers;
+        self.overlay = Some(Overlay::Tagger(Box::new(Tagger::new(token, artist, album))));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let (mut songs, mut problems) = (vec![], vec![]);
+            for f in files {
+                match tags::read(&root.join(&f)) {
+                    Ok(s) => songs.push(s),
+                    Err(e) => problems.push(format!("{} {e}", f.rsplit('/').next().unwrap_or(&f))),
+                }
+            }
+            let _ = tx.send(Msg::Tagger(token, Answer::Read(songs, problems)));
+        });
+    }
+
+    fn find_root(&mut self) -> Option<PathBuf> {
+        let addr = self.addr.clone();
+        let root = self.mpd(|c| Ok(art::music_root(c, &addr))).flatten()?;
+        self.root = root.clone();
+        Some(root)
+    }
+
+    /// Let the tagging screen deal with something, then do what it asks.
+    fn tagger(&mut self, f: impl FnOnce(&mut Tagger) -> Do) {
+        let Some(Overlay::Tagger(g)) = &mut self.overlay else { return };
+        let (todo, token, tx) = (f(g), g.token, self.tx.clone());
+        match todo {
+            Do::Nothing => {}
+            Do::Close => self.overlay = None,
+            Do::Search(q) => {
+                thread::spawn(move || tx.send(Msg::Tagger(token, Answer::Found(mb::search(&q)))));
+            }
+            Do::Fetch(id) => {
+                thread::spawn(move || tx.send(Msg::Tagger(token, Answer::Got(Box::new(mb::fetch(&id))))));
+            }
+            Do::Save(plan) => {
+                self.library.want = Some(g.result());
+                thread::spawn(move || {
+                    let (mut done, mut failed) = (vec![], vec![]);
+                    match tags::Journal::start() {
+                        Err(e) => failed.push(format!("there's nowhere to keep the old tags ({e})")),
+                        Ok(mut journal) => {
+                            for (i, (song, changes)) in plan.iter().enumerate() {
+                                let _ = tx.send(Msg::Tagger(token, Answer::Saving(i + 1)));
+                                match journal.save(song, changes) {
+                                    Ok(()) => done.push(song.path.clone()),
+                                    Err(e) => failed.push(format!("{} {e}", song.file_name())),
+                                }
+                            }
+                        }
+                    }
+                    let _ = tx.send(Msg::Tagger(token, Answer::Saved { done, failed }));
+                });
+            }
+        }
+    }
+
+    /// Have mpd read these files again.
+    fn reread(&mut self, files: &[PathBuf]) {
+        let inside = |f: &PathBuf| Some(f.strip_prefix(&self.root).ok()?.parent()?.to_str()?.to_string());
+        let mut folders: Vec<String> = files.iter().filter_map(inside).collect();
+        folders.sort();
+        folders.dedup();
+        // mpd only queues so many of these.
+        let cmds: Vec<String> = if folders.len() > 16 || folders.iter().any(String::is_empty) {
+            vec!["update".into()]
+        } else {
+            folders.iter().map(|f| format!("update {}", quote(f))).collect()
+        };
+        for c in cmds {
+            self.mpd(|m| m.run(&c));
+        }
+    }
+
+    fn tagged(&mut self, what: &str, done: &[PathBuf], failed: &[String]) {
+        self.reread(done);
+        let n = done.len();
+        let text = format!("{what} {n} {}", if n == 1 { "file" } else { "files" });
+        match failed.first() {
+            None => self.say(text),
+            Some(f) => self.warn(format!("{text}. {} not changed: {f}", failed.len())),
+        }
     }
 
     fn note_open_files(&self) {
@@ -775,6 +895,7 @@ impl App {
         names.dedup();
         let l = &mut self.library;
         l.lists[0].set_len(names.len());
+        let keep = l.want.as_ref().map(|w| w.0.clone()).filter(|w| names.contains(w)).or(keep);
         if let Some(i) = keep.and_then(|k| names.iter().position(|n| *n == k)) {
             l.lists[0].select(i);
         }
@@ -844,7 +965,11 @@ impl App {
                     let old = self.album().cloned().filter(|_| self.library.last_artist == artist);
                     self.library.albums = dated.into_iter().map(|d| d.1).collect();
                     self.library.lists[1].restart(self.library.albums.len());
-                    if let Some(i) = old.and_then(|o| self.library.albums.iter().position(|a| *a == o)) {
+                    let want = self.library.want.clone().filter(|w| Some(&w.0) == artist.as_ref() && self.library.albums.contains(&w.1));
+                    if want.is_some() {
+                        self.library.want = None;
+                    }
+                    if let Some(i) = want.map(|w| w.1).or(old).and_then(|o| self.library.albums.iter().position(|a| *a == o)) {
                         self.library.lists[1].select(i);
                     }
                     self.library.last_artist = artist.clone();
@@ -1129,6 +1254,17 @@ impl App {
                     self.ask_measure(s);
                 }
             }
+            Tag => self.start_tagger(),
+            UndoTags => match tags::last() {
+                Some((journal, n)) if n > 0 => {
+                    let files = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+                    self.overlay = Some(Overlay::Confirm {
+                        question: format!("Put back the tags {files} had before the last tagging?"),
+                        sure: Sure::UndoTags(journal),
+                    });
+                }
+                _ => self.say("There's no tagging to undo"),
+            },
             MeasureAll => self.ask_measure(Scope::Library),
             Love => self.love(),
             Themes => {
@@ -1296,6 +1432,14 @@ impl App {
                     s.stop();
                 }
             }
+            Sure::UndoTags(journal) => {
+                self.find_root();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let (done, failed) = tags::undo(&journal);
+                    let _ = tx.send(Msg::Undone(done, failed));
+                });
+            }
             Sure::Quit => self.quit = true,
             Sure::Clear => {
                 self.command("clear");
@@ -1406,6 +1550,9 @@ impl App {
     }
 
     fn overlay_key(&mut self, k: KeyEvent) {
+        if let Some(Overlay::Tagger(_)) = self.overlay {
+            return self.tagger(|g| g.key(k));
+        }
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if k.code == KeyCode::Esc || ctrl_c {
             return self.cancel();
@@ -1481,7 +1628,7 @@ impl App {
                     self.random_kind();
                 }
             },
-            None => {}
+            Some(Overlay::Tagger(_)) | None => {}
         }
     }
 
@@ -1559,6 +1706,9 @@ impl App {
     }
 
     fn paste(&mut self, s: &str) {
+        if let Some(Overlay::Tagger(_)) = self.overlay {
+            return self.tagger(|g| g.paste(s));
+        }
         for c in s.chars().filter(|c| !c.is_control()) {
             let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
             // Only into a text box: pasted text must never act as keys.
@@ -1581,6 +1731,7 @@ impl App {
                         list.step(by.signum());
                         self.preview();
                     }
+                    Some(Overlay::Tagger(g)) => g.scroll(by.signum()),
                     Some(Overlay::Random { list, .. }) => {
                         list.step(by.signum());
                         self.random_kind();
@@ -1640,6 +1791,13 @@ impl App {
     }
 
     fn click(&mut self, hit: Option<(Rect, Hit)>, column: u16, double: bool) {
+        if let Some(Overlay::Tagger(_)) = self.overlay {
+            // A stray click mustn't close this: there may be work in it.
+            if let Some((_, Hit::OverlayRow(at))) = hit {
+                self.tagger(|g| g.click(at, double));
+            }
+            return;
+        }
         if self.overlay.is_some() {
             match hit {
                 Some((_, Hit::OverlayRow(row))) => {
@@ -1748,6 +1906,20 @@ impl App {
                     self.say(if on { "Loved on last.fm" } else { "No longer loved on last.fm" });
                 }
             }
+            Msg::Tagger(token, a) => {
+                if !matches!(&self.overlay, Some(Overlay::Tagger(g)) if g.token == token) {
+                    return;
+                }
+                let saved = match &a {
+                    Answer::Saved { done, failed } => Some((done.clone(), failed.clone())),
+                    _ => None,
+                };
+                self.tagger(|g| g.answer(a));
+                if let Some((done, failed)) = saved {
+                    self.tagged("Tagged", &done, &failed);
+                }
+            }
+            Msg::Undone(done, failed) => self.tagged("Put back the tags of", &done, &failed),
             Msg::Gain(p) if p.finished => {
                 self.scan = None;
                 self.gain = None;

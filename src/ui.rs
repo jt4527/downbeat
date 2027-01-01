@@ -40,7 +40,7 @@ pub fn cut(s: &str, width: usize) -> String {
 }
 
 /// Write text in at most `width` columns. Returns how many it took.
-fn put(buf: &mut Buffer, x: u16, y: u16, width: usize, text: &str, style: Style) -> u16 {
+pub fn put(buf: &mut Buffer, x: u16, y: u16, width: usize, text: &str, style: Style) -> u16 {
     let a = buf.area;
     if y < a.y || y >= a.bottom() || x < a.x || x >= a.right() {
         return 0;
@@ -51,16 +51,16 @@ fn put(buf: &mut Buffer, x: u16, y: u16, width: usize, text: &str, style: Style)
     t.width() as u16
 }
 
-fn put_right(buf: &mut Buffer, area: Rect, text: &str, style: Style) -> u16 {
+pub fn put_right(buf: &mut Buffer, area: Rect, text: &str, style: Style) -> u16 {
     let w = (text.width() as u16).min(area.width);
     put(buf, area.right() - w, area.y, w as usize, text, style)
 }
 
-fn fg(c: Color) -> Style {
+pub fn fg(c: Color) -> Style {
     Style::new().fg(c)
 }
 
-fn row(area: Rect, i: u16) -> Rect {
+pub fn row(area: Rect, i: u16) -> Rect {
     Rect { y: area.y + i, height: 1, ..area }
 }
 
@@ -217,6 +217,7 @@ fn hints(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) {
         match o {
             Overlay::Menu { .. } => &[("Type", "to search"), ("↑↓", "choose"), ("Enter", "do it"), ("Esc", "close")],
             Overlay::Themes { .. } => &[("↑↓", "try"), ("Enter", "keep"), ("e", "make your own copy"), ("Esc", "go back")],
+            Overlay::Tagger(g) => g.hints(),
             Overlay::Prompt { .. } => &[("Enter", "save"), ("Esc", "cancel")],
             Overlay::Confirm { sure: Sure::Measure(_), .. } => {
                 &[("y", "yes"), ("r", "yes, and redo any that have levels"), ("n", "no")]
@@ -287,15 +288,15 @@ fn offline(app: &App, area: Rect, buf: &mut Buffer, t: &Theme) {
     empty(buf, area, &[&line, &why, "", "To start it: systemctl --user start mpd", "I'll connect as soon as it answers."], t);
 }
 
-struct Row<'a> {
+pub struct Row<'a> {
     /// Drawn from the left; widths are chosen by the caller.
-    cells: Vec<(&'a str, usize, Color)>,
-    right: String,
-    bold: bool,
+    pub cells: Vec<(&'a str, usize, Color)>,
+    pub right: String,
+    pub bold: bool,
 }
 
 /// The common list: selection, scrolling, mouse.
-fn list<'a>(
+pub fn list<'a>(
     app_hits: &mut Vec<(Rect, Hit)>,
     l: &mut List,
     area: Rect,
@@ -386,7 +387,7 @@ fn filter_line(app: &App, area: Rect, buf: &mut Buffer, t: &Theme, count: usize)
 }
 
 /// A one-line text box showing the end of long text.
-fn input(buf: &mut Buffer, area: Rect, label: &str, text: &str, t: &Theme) -> Position {
+pub fn input(buf: &mut Buffer, area: Rect, label: &str, text: &str, t: &Theme) -> Position {
     let w = put(buf, area.x + 1, area.y, area.width as usize, label, fg(t.accent));
     let room = (area.width as usize).saturating_sub(w as usize + 14).max(4);
     let mut shown = text;
@@ -637,7 +638,16 @@ fn overlay(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Pos
     // Taken out while drawing, so the rest of the app can be read freely.
     let mut o = app.overlay.take()?;
     let space = Rect { y: area.y + 1, height: area.height - 2, ..area };
+    if let Overlay::Tagger(g) = &mut o {
+        frame(buf, space, "Tag from MusicBrainz", t);
+        app.hits.push((space, Hit::Overlay));
+        let inner = Rect { x: space.x + 1, y: space.y + 1, width: space.width.saturating_sub(2), height: space.height.saturating_sub(2) };
+        let cursor = g.draw(inner, buf, t, &mut app.hits);
+        app.overlay = Some(o);
+        return cursor;
+    }
     let (title, want_w, want_h) = match &o {
+        Overlay::Tagger(_) => return None,
         Overlay::Menu { list, .. } => ("What would you like to do?", 62, list.count().max(1) as u16 + 4),
         Overlay::Themes { list, .. } => ("Theme", 40, list.count() as u16 + 2),
         Overlay::Prompt { title, .. } => (*title, 50, 3),
@@ -697,6 +707,7 @@ fn overlay(app: &mut App, area: Rect, buf: &mut Buffer, t: &Theme) -> Option<Pos
                     put(buf, x, inner.y + y, inner.right().saturating_sub(x) as usize, word, fg(t.dim));
                 }
             }
+            Overlay::Tagger(_) => {}
             Overlay::Confirm { question, .. } => {
                 put(buf, inner.x + 1, inner.y, inner.width as usize - 1, question, fg(t.text));
             }

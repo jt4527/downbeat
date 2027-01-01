@@ -68,6 +68,25 @@ you tune in usually won't. To turn this off, press Space and type "radio".
 
 SomaFM is paid for by its listeners: https://somafm.com/support/
 
+## Tagging from MusicBrainz
+
+In the library, press `T` on an album.
+
+1. **Choose the release.** Each shows its date, country, format, label and catalogue
+   number. Press `/` to search by other words, a catalogue number or a barcode, or
+   paste a MusicBrainz link. An album tagged before goes straight to its release, so
+   you can pick up edits made since.
+2. **Check the changes**, file by file. `←` and `→` match a file to another track, or
+   to none.
+3. **Press Enter to save.** Nothing is written before that.
+
+It fills in much the same things as Picard, including the MusicBrainz IDs. What
+MusicBrainz doesn't have is left alone, along with genres, comments, covers and
+ReplayGain. Files aren't renamed or moved.
+
+Each file is changed in a copy, checked, and then swapped in. To put the old tags back,
+press Space and type "undo".
+
 ## Something random
 
 Press the backtick key, choose songs, albums or artists, type how many, and

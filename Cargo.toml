@@ -2,13 +2,14 @@
 name = "downbeat"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 description = "A terminal player for mpd with easy themes, keys you don't have to memorise, and a visualiser that hits on the beat"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libc = "0.2"
+lofty = "0.26"
 md-5 = "0.11"
 ratatui = "0.30"
 rustfft = "6.4"
